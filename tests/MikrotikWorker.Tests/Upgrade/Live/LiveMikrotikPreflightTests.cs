@@ -42,7 +42,7 @@ public sealed class LiveMikrotikPreflightTests
         string? localConfigPath = FindLocalConfigPath();
         Assert.True(
             localConfigPath is not null,
-            "Missing appsettings.Development.local.json (gitignored). Create it with Mikrotik Enabled/Username/Password.");
+            "Missing appsettings.Development.local.json (gitignored). Create it with Mikrotik Enabled/Credentials.");
 
         IConfigurationRoot configuration = new ConfigurationBuilder()
             .AddJsonFile(localConfigPath, optional: false, reloadOnChange: false)
@@ -52,14 +52,15 @@ public sealed class LiveMikrotikPreflightTests
         configuration.GetSection(MikroTikOptions.SectionName).Bind(options);
 
         Assert.True(options.Enabled, "Mikrotik:Enabled must be true in the local config for live pre-flight.");
-        Assert.False(string.IsNullOrWhiteSpace(options.Username), "Mikrotik:Username is required.");
-        Assert.False(string.IsNullOrEmpty(options.Password), "Mikrotik:Password is required.");
+        Assert.NotEmpty(options.Credentials);
+        Assert.False(string.IsNullOrWhiteSpace(options.Credentials[0].Username), "Mikrotik:Credentials:0:Username is required.");
+        Assert.False(string.IsNullOrEmpty(options.Credentials[0].Password), "Mikrotik:Credentials:0:Password is required.");
 
         Assert.True(
             await IsTcpReachableAsync(LiveHost, options.Port, TimeSpan.FromSeconds(3)),
             $"TCP connectivity failure: {LiveHost}:{options.Port} is not reachable.");
 
-        string password = options.Password;
+        string password = options.Credentials[0].Password;
         RecordingLoggerProvider logs = new();
         ILoggerFactory loggerFactory = LoggerFactory.Create(builder =>
         {
@@ -77,7 +78,7 @@ public sealed class LiveMikrotikPreflightTests
         MikrotikConnectionOptions connection = new()
         {
             Host = LiveHost,
-            Username = options.Username,
+            Username = options.Credentials[0].Username,
             Password = password,
         };
 

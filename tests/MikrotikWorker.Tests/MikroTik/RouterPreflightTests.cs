@@ -766,8 +766,7 @@ public sealed class RouterPreflightTests
             MikroTikOptions mikroTik = new()
             {
                 Enabled = true,
-                Username = "admin",
-                Password = SharedPassword,
+                Credentials = [new() { Username = "admin", Password = SharedPassword }],
                 Port = 8728,
                 ConnectionTimeout = TimeSpan.FromSeconds(10),
                 ReconnectInterval = TimeSpan.FromSeconds(30),

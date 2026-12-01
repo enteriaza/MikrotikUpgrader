@@ -14,6 +14,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MikrotikWorker.Configuration;
+using MikrotikWorker.MikroTik;
 
 namespace MikrotikWorker.Upgrade;
 
@@ -132,11 +133,10 @@ internal static class LivePackageCompatibilityAuditRunner
         // Live audit must not depend on or mutate firmware upgrade enablement.
         _ = upgradeOptions.Enabled;
 
-        if (string.IsNullOrWhiteSpace(mikroTikOptions.Username)
-            || string.IsNullOrEmpty(mikroTikOptions.Password))
+        if (AppSettingsRouterCredentialResolver.GetConfiguredCredentials(mikroTikOptions).Count == 0)
         {
             Console.Error.WriteLine(
-                "Live package compatibility audit requires shared Mikrotik:Username and Mikrotik:Password "
+                "Live package compatibility audit requires at least one shared Mikrotik:Credentials set "
                 + "before any router connection is attempted. Credentials are never taken from the CSV.");
             return 2;
         }

@@ -69,7 +69,7 @@ Future jobs never block eligible jobs. Occupied workers never block the schedule
 
 ## Credentials
 
-Production DI registers `IRouterCredentialResolver` → `AppSettingsRouterCredentialResolver`. Every scheduled job receives the shared `Mikrotik:Username` / `Mikrotik:Password`. CSV rows never carry credentials. Empty/missing username or password yields a failed credential resolution (job fails closed). There is no per-router vault integration in this milestone.
+Production DI registers `IRouterCredentialResolver` → `AppSettingsRouterCredentialResolver`. Every scheduled job receives the shared `Mikrotik:Credentials` sets; `RouterJobExecutor` tries them in order, moving to the next set only when the router refuses login. When every set is refused, the failure is logged and the job enters the authentication retry loop. CSV rows never carry credentials. No complete credential set yields a failed credential resolution (job fails closed). There is no per-router vault integration in this milestone.
 
 ## Related documents
 

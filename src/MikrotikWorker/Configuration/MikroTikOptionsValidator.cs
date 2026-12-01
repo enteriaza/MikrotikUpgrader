@@ -3,7 +3,7 @@
 //
 // Description:
 // IValidateOptions for MikroTikOptions. Always validates port and timeouts;
-// username/password are required only when Mikrotik:Enabled is true.
+// at least one complete credential set is required only when Mikrotik:Enabled is true.
 //
 // -----------------------------------------------------------------------------
 
@@ -40,14 +40,24 @@ internal sealed class MikroTikOptionsValidator : IValidateOptions<MikroTikOption
 
         if (options.Enabled)
         {
-            if (string.IsNullOrWhiteSpace(options.Username))
+            IReadOnlyList<MikroTikCredentialOptions?> credentials = options.Credentials ?? [];
+            if (credentials.Count == 0)
             {
-                errors.Add("Mikrotik:Username must be configured when Mikrotik:Enabled is true.");
+                errors.Add("Mikrotik:Credentials must contain at least one credential set when Mikrotik:Enabled is true.");
             }
 
-            if (string.IsNullOrEmpty(options.Password))
+            for (int i = 0; i < credentials.Count; i++)
             {
-                errors.Add("Mikrotik:Password must be configured when Mikrotik:Enabled is true.");
+                MikroTikCredentialOptions? credential = credentials[i];
+                if (string.IsNullOrWhiteSpace(credential?.Username))
+                {
+                    errors.Add($"Mikrotik:Credentials:{i}:Username must be configured when Mikrotik:Enabled is true.");
+                }
+
+                if (string.IsNullOrEmpty(credential?.Password))
+                {
+                    errors.Add($"Mikrotik:Credentials:{i}:Password must be configured when Mikrotik:Enabled is true.");
+                }
             }
         }
 

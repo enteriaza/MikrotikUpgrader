@@ -25,7 +25,7 @@ public sealed class MikrotikApiClientTests
 
     /// <summary>
     /// Scenario: The shape of <c>MikroTikOptions</c> is inspected by reflection.
-    /// Expected: It exposes <c>Username</c> and <c>Password</c> but has no <c>Host</c> or <c>Address</c> property.
+    /// Expected: It exposes <c>Credentials</c> but has no <c>Host</c> or <c>Address</c> property.
     /// Invariant: Global options hold only shared credentials; each router's address comes from its own connection options.
     /// </summary>
     [Fact]
@@ -35,8 +35,7 @@ public sealed class MikrotikApiClientTests
 
         Assert.Null(optionsType.GetProperty("Host"));
         Assert.Null(optionsType.GetProperty("Address"));
-        Assert.NotNull(optionsType.GetProperty("Username"));
-        Assert.NotNull(optionsType.GetProperty("Password"));
+        Assert.NotNull(optionsType.GetProperty("Credentials"));
     }
 
     /// <summary>
@@ -56,8 +55,7 @@ public sealed class MikrotikApiClientTests
             new MikroTikOptions
             {
                 Enabled = false,
-                Username = string.Empty,
-                Password = string.Empty,
+                Credentials = [],
             });
         Assert.False(disabled.Failed);
 
@@ -66,8 +64,7 @@ public sealed class MikrotikApiClientTests
             new MikroTikOptions
             {
                 Enabled = true,
-                Username = string.Empty,
-                Password = "secret",
+                Credentials = [new() { Username = string.Empty, Password = "secret" }],
             });
         Assert.True(enabledMissingUser.Failed);
         Assert.DoesNotContain(

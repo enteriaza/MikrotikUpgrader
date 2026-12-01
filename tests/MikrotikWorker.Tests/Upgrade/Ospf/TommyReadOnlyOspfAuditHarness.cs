@@ -83,8 +83,8 @@ public sealed class TommyReadOnlyOspfAuditHarness
         MikrotikConnectionOptions connOpts = new()
         {
             Host = targetIp.ToString(),
-            Username = mikrotik.Value.Username,
-            Password = mikrotik.Value.Password,
+            Username = mikrotik.Value.Credentials[0].Username,
+            Password = mikrotik.Value.Credentials[0].Password,
             Port = mikrotik.Value.Port,
         };
 

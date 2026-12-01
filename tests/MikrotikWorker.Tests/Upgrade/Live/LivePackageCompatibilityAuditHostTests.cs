@@ -219,8 +219,8 @@ public sealed class LivePackageCompatibilityAuditHostTests
         {
             ["FirmwareFiles:Path"] = firmwareRoot,
             ["Mikrotik:Enabled"] = "false",
-            ["Mikrotik:Username"] = "admin",
-            ["Mikrotik:Password"] = "secret",
+            ["Mikrotik:Credentials:0:Username"] = "admin",
+            ["Mikrotik:Credentials:0:Password"] = "secret",
             ["Mikrotik:Port"] = "8728",
             ["Mikrotik:ConnectionTimeout"] = "00:00:10",
             ["Mikrotik:ReconnectInterval"] = "00:00:30",

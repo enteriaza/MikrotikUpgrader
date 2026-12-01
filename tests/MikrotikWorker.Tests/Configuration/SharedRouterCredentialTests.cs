@@ -42,13 +42,40 @@ public sealed class SharedRouterCredentialTests
     {
         AppSettingsRouterCredentialResolver resolver = CreateResolver(SharedUsername, SharedPassword);
 
-        RouterCredentials? credentials = await resolver.ResolveAsync(
+        IReadOnlyList<RouterCredentials> credentials = await resolver.ResolveAsync(
             CreateJob("192.168.1.1"),
             CancellationToken.None);
 
-        Assert.NotNull(credentials);
-        Assert.Equal(SharedUsername, credentials.Username);
-        Assert.Equal(SharedPassword, credentials.Password);
+        RouterCredentials single = Assert.Single(credentials);
+        Assert.Equal(SharedUsername, single.Username);
+        Assert.Equal(SharedPassword, single.Password);
+    }
+
+    /// <summary>
+    /// Resolver over three configured credential sets, one of them incomplete.
+    /// Expects the complete sets in configured order with the incomplete set skipped.
+    /// </summary>
+    [Fact]
+    public async Task AppSettingsResolver_ReturnsAllCompleteSets_InConfiguredOrder()
+    {
+        AppSettingsRouterCredentialResolver resolver = new(Options.Create(new MikroTikOptions
+        {
+            Enabled = true,
+            Credentials =
+            [
+                new() { Username = "first", Password = "p1" },
+                new() { Username = " ", Password = "p2" },
+                new() { Username = "third", Password = "p3" },
+            ],
+        }));
+
+        IReadOnlyList<RouterCredentials> credentials = await resolver.ResolveAsync(
+            CreateJob("192.168.1.1"),
+            CancellationToken.None);
+
+        Assert.Equal(
+            [new RouterCredentials("first", "p1"), new RouterCredentials("third", "p3")],
+            credentials);
     }
 
     /// <summary>
@@ -60,13 +87,11 @@ public sealed class SharedRouterCredentialTests
     {
         AppSettingsRouterCredentialResolver resolver = CreateResolver(SharedUsername, SharedPassword);
 
-        RouterCredentials? first = await resolver.ResolveAsync(CreateJob("10.0.0.1"), CancellationToken.None);
-        RouterCredentials? second = await resolver.ResolveAsync(CreateJob("10.0.0.2"), CancellationToken.None);
+        IReadOnlyList<RouterCredentials> first = await resolver.ResolveAsync(CreateJob("10.0.0.1"), CancellationToken.None);
+        IReadOnlyList<RouterCredentials> second = await resolver.ResolveAsync(CreateJob("10.0.0.2"), CancellationToken.None);
 
-        Assert.NotNull(first);
-        Assert.NotNull(second);
-        Assert.Equal(first.Username, second.Username);
-        Assert.Equal(first.Password, second.Password);
+        Assert.NotEmpty(first);
+        Assert.Equal(first, second);
     }
 
     /// <summary>
@@ -81,8 +106,7 @@ public sealed class SharedRouterCredentialTests
             new MikroTikOptions
             {
                 Enabled = true,
-                Username = " ",
-                Password = SharedPassword,
+                Credentials = [new() { Username = " ", Password = SharedPassword }],
             });
 
         Assert.True(result.Failed);
@@ -102,8 +126,7 @@ public sealed class SharedRouterCredentialTests
             new MikroTikOptions
             {
                 Enabled = true,
-                Username = SharedUsername,
-                Password = string.Empty,
+                Credentials = [new() { Username = SharedUsername, Password = string.Empty }],
             });
 
         Assert.True(result.Failed);
@@ -111,6 +134,46 @@ public sealed class SharedRouterCredentialTests
         Assert.DoesNotContain(
             result.Failures,
             static f => f.Contains(SharedUsername, StringComparison.Ordinal) && f.Contains('='));
+    }
+
+    /// <summary>
+    /// Enabled options with no credential sets.
+    /// Expects failure citing Mikrotik:Credentials.
+    /// </summary>
+    [Fact]
+    public void Validator_RejectsEmptyCredentials_WhenEnabled()
+    {
+        ValidateOptionsResult result = new MikroTikOptionsValidator().Validate(
+            null,
+            new MikroTikOptions { Enabled = true, Credentials = [] });
+
+        Assert.True(result.Failed);
+        Assert.Contains(result.Failures, static f => f.Contains("Mikrotik:Credentials", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// Enabled options where only the second of two credential sets is incomplete.
+    /// Expects a failure naming index 1 without echoing the first set's password.
+    /// </summary>
+    [Fact]
+    public void Validator_RejectsIncompleteLaterCredentialSet_WhenEnabled()
+    {
+        ValidateOptionsResult result = new MikroTikOptionsValidator().Validate(
+            null,
+            new MikroTikOptions
+            {
+                Enabled = true,
+                Credentials =
+                [
+                    new() { Username = SharedUsername, Password = SharedPassword },
+                    new() { Username = "second", Password = string.Empty },
+                ],
+            });
+
+        Assert.True(result.Failed);
+        string failure = Assert.Single(result.Failures);
+        Assert.Contains("Mikrotik:Credentials:1:Password", failure, StringComparison.Ordinal);
+        Assert.DoesNotContain(SharedPassword, failure, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -125,8 +188,7 @@ public sealed class SharedRouterCredentialTests
             new MikroTikOptions
             {
                 Enabled = false,
-                Username = string.Empty,
-                Password = string.Empty,
+                Credentials = [],
                 Port = 8728,
                 ConnectionTimeout = TimeSpan.FromSeconds(10),
                 ReconnectInterval = TimeSpan.FromSeconds(30),
@@ -230,6 +292,108 @@ public sealed class SharedRouterCredentialTests
     }
 
     /// <summary>
+    /// Three credential sets where the router refuses the first two.
+    /// Expects each set tried in order, the job connected with the third, and no authentication retry recorded.
+    /// </summary>
+    [Fact]
+    public async Task Executor_FallsBackToNextCredentialSet_WhenAuthenticationRefused()
+    {
+        RecordingLoggerProvider logs = new();
+        FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero));
+        CredentialFallbackConnectionFactory factory = new(acceptedUsername: "third");
+        await using ExecutionHost host = await ExecutionHost.CreateAsync(
+            time,
+            factory,
+            enabled: true,
+            username: SharedUsername,
+            password: SharedPassword,
+            executorLogger: logs.CreateLogger("RouterJobExecutor"),
+            credentials: ThreeCredentialSets());
+
+        Guid importId = Guid.NewGuid();
+        MikrotikScheduledJob job = CreateScheduledJob(importId, time, "192.168.20.1");
+        host.Scheduler.RegisterImport(importId, 1);
+        await host.Scheduler.ScheduleAsync(job, CancellationToken.None);
+        host.Scheduler.SetAcceptedPath(importId, host.AcceptedCsv);
+
+        await WaitForAsync(() => !host.Scheduler.IsTracked(importId), TimeSpan.FromSeconds(5));
+
+        Assert.Equal(["first", "second", "third"], factory.AttemptedUsernames);
+        Assert.Equal(0, job.AuthenticationFailureCount);
+        Assert.Contains(
+            logs.Messages,
+            static m => m.Contains("Authenticated using credential set 3 of 3", StringComparison.Ordinal));
+        Assert.DoesNotContain(logs.Messages, static m => m.Contains("p1", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// Three credential sets all refused by the router.
+    /// Expects every set tried once, the all-sets failure logged, and the job placed in the authentication retry loop.
+    /// </summary>
+    [Fact]
+    public async Task Executor_EntersAuthenticationRetry_WhenAllCredentialSetsRefused()
+    {
+        RecordingLoggerProvider logs = new();
+        FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero));
+        CredentialFallbackConnectionFactory factory = new(acceptedUsername: null);
+        await using ExecutionHost host = await ExecutionHost.CreateAsync(
+            time,
+            factory,
+            enabled: true,
+            username: SharedUsername,
+            password: SharedPassword,
+            executorLogger: logs.CreateLogger("RouterJobExecutor"),
+            credentials: ThreeCredentialSets());
+
+        Guid importId = Guid.NewGuid();
+        MikrotikScheduledJob job = CreateScheduledJob(importId, time, "192.168.20.2");
+        host.Scheduler.RegisterImport(importId, 1);
+        await host.Scheduler.ScheduleAsync(job, CancellationToken.None);
+        host.Scheduler.SetAcceptedPath(importId, host.AcceptedCsv);
+
+        await WaitForAsync(() => job.AuthenticationFailureCount == 1, TimeSpan.FromSeconds(5));
+
+        Assert.Equal(["first", "second", "third"], factory.AttemptedUsernames);
+        Assert.Equal(JobRetryFailureCategory.Authentication, job.LastRetryFailureCategory);
+        Assert.True(host.Scheduler.IsTracked(importId));
+        Assert.Contains(
+            logs.Messages,
+            static m => m.Contains("Authentication failed using all 3 credential sets", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// Three credential sets where the first attempt fails with a transport error.
+    /// Expects no further credential sets tried and a connection (not authentication) retry.
+    /// </summary>
+    [Fact]
+    public async Task Executor_DoesNotTryNextCredentialSet_OnConnectionFailure()
+    {
+        FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero));
+        CredentialFallbackConnectionFactory factory = new(
+            acceptedUsername: "third",
+            failure: new IOException("connect refused"));
+        await using ExecutionHost host = await ExecutionHost.CreateAsync(
+            time,
+            factory,
+            enabled: true,
+            username: SharedUsername,
+            password: SharedPassword,
+            credentials: ThreeCredentialSets());
+
+        Guid importId = Guid.NewGuid();
+        MikrotikScheduledJob job = CreateScheduledJob(importId, time, "192.168.20.3");
+        host.Scheduler.RegisterImport(importId, 1);
+        await host.Scheduler.ScheduleAsync(job, CancellationToken.None);
+        host.Scheduler.SetAcceptedPath(importId, host.AcceptedCsv);
+
+        await WaitForAsync(() => job.ConnectionFailureCount == 1, TimeSpan.FromSeconds(5));
+
+        Assert.Equal(["first"], factory.AttemptedUsernames);
+        Assert.Equal(0, job.AuthenticationFailureCount);
+        Assert.Equal(JobRetryFailureCategory.Connection, job.LastRetryFailureCategory);
+    }
+
+    /// <summary>
     /// ResolveAsync with an already-cancelled token.
     /// Expects OperationCanceledException.
     /// </summary>
@@ -291,13 +455,13 @@ public sealed class SharedRouterCredentialTests
     /// Expects null credentials (caller must treat as unresolved).
     /// </summary>
     [Fact]
-    public async Task AppSettingsResolver_ReturnsNull_WhenCredentialsBlank()
+    public async Task AppSettingsResolver_ReturnsEmpty_WhenCredentialsBlank()
     {
         AppSettingsRouterCredentialResolver resolver = CreateResolver(string.Empty, string.Empty);
-        RouterCredentials? credentials = await resolver.ResolveAsync(
+        IReadOnlyList<RouterCredentials> credentials = await resolver.ResolveAsync(
             CreateJob("10.0.0.1"),
             CancellationToken.None);
-        Assert.Null(credentials);
+        Assert.Empty(credentials);
     }
 
     /// <summary>
@@ -316,8 +480,8 @@ public sealed class SharedRouterCredentialTests
                 additionalConfiguration: new Dictionary<string, string?>
                 {
                     [$"{MikroTikOptions.SectionName}:Enabled"] = "true",
-                    [$"{MikroTikOptions.SectionName}:Username"] = "",
-                    [$"{MikroTikOptions.SectionName}:Password"] = SharedPassword,
+                    [$"{MikroTikOptions.SectionName}:Credentials:0:Username"] = "",
+                    [$"{MikroTikOptions.SectionName}:Credentials:0:Password"] = SharedPassword,
                 });
 
             OptionsValidationException exception = Assert.Throws<OptionsValidationException>(app.Start);
@@ -346,8 +510,8 @@ public sealed class SharedRouterCredentialTests
                 additionalConfiguration: new Dictionary<string, string?>
                 {
                     [$"{MikroTikOptions.SectionName}:Enabled"] = "true",
-                    [$"{MikroTikOptions.SectionName}:Username"] = SharedUsername,
-                    [$"{MikroTikOptions.SectionName}:Password"] = "",
+                    [$"{MikroTikOptions.SectionName}:Credentials:0:Username"] = SharedUsername,
+                    [$"{MikroTikOptions.SectionName}:Credentials:0:Password"] = "",
                 });
 
             OptionsValidationException exception = Assert.Throws<OptionsValidationException>(app.Start);
@@ -380,8 +544,9 @@ public sealed class SharedRouterCredentialTests
 
             Assert.IsType<AppSettingsRouterCredentialResolver>(resolver);
             Assert.False(options.Value.Enabled);
-            Assert.Equal("your-router-username", options.Value.Username);
-            Assert.Equal("your-router-password", options.Value.Password);
+            MikroTikCredentialOptions credential = Assert.Single(options.Value.Credentials);
+            Assert.Equal("your-router-username", credential.Username);
+            Assert.Equal("your-router-password", credential.Password);
         }
         finally
         {
@@ -396,9 +561,18 @@ public sealed class SharedRouterCredentialTests
         new(Options.Create(new MikroTikOptions
         {
             Enabled = true,
-            Username = username,
-            Password = password,
+            Credentials = [new() { Username = username, Password = password }],
         }));
+
+    /// <summary>
+    /// Three complete credential sets named <c>first</c>, <c>second</c> and <c>third</c>.
+    /// </summary>
+    private static List<MikroTikCredentialOptions> ThreeCredentialSets() =>
+    [
+        new() { Username = "first", Password = "p1" },
+        new() { Username = "second", Password = "p2" },
+        new() { Username = "third", Password = "p3" },
+    ];
 
     /// <summary>
     /// Minimal MikrotikScheduledJob for resolver unit tests (due window, given IP).
@@ -472,6 +646,62 @@ public sealed class SharedRouterCredentialTests
             CancellationToken cancellationToken)
         {
             Connections.Add(connection);
+            return Task.FromResult<ITikConnection>(FakeMikrotikConnections.CreateFullyPopulated());
+        }
+    }
+
+    /// <summary>
+    /// Records attempted usernames in order; refuses login for every username except
+    /// <c>acceptedUsername</c>, or throws <c>failure</c> on every attempt when supplied.
+    /// </summary>
+    /// <param name="acceptedUsername">Username the fake router accepts; <see langword="null"/> refuses all.</param>
+    /// <param name="failure">Optional non-authentication exception thrown on every attempt.</param>
+    private sealed class CredentialFallbackConnectionFactory(string? acceptedUsername, Exception? failure = null)
+        : IMikrotikConnectionFactory
+    {
+        /// <summary>Guards <see cref="_attempted"/> against concurrent worker access.</summary>
+        private readonly Lock _gate = new();
+
+        /// <summary>Usernames in the order connect was attempted.</summary>
+        private readonly List<string> _attempted = [];
+
+        /// <summary>Snapshot of usernames in the order connect was attempted.</summary>
+        public IReadOnlyList<string> AttemptedUsernames
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _attempted.ToList();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Records the username, then throws the configured failure, refuses login, or returns a fake connection.
+        /// </summary>
+        /// <param name="connection">Connection options for the attempted router.</param>
+        /// <param name="cancellationToken">Cancellation token (ignored).</param>
+        /// <returns>A fake connection when the username is accepted.</returns>
+        public Task<ITikConnection> CreateAsync(
+            MikrotikConnectionOptions connection,
+            CancellationToken cancellationToken)
+        {
+            lock (_gate)
+            {
+                _attempted.Add(connection.Username);
+            }
+
+            if (failure is not null)
+            {
+                throw failure;
+            }
+
+            if (!string.Equals(connection.Username, acceptedUsername, StringComparison.Ordinal))
+            {
+                throw new TikConnectionLoginRefusedException("invalid user name or password", "api");
+            }
+
             return Task.FromResult<ITikConnection>(FakeMikrotikConnections.CreateFullyPopulated());
         }
     }
@@ -568,6 +798,7 @@ public sealed class SharedRouterCredentialTests
         /// <param name="port">MikroTik API port set in the global options.</param>
         /// <param name="executorLogger">Optional logger for <see cref="RouterJobExecutor"/>; a no-op logger is used when <see langword="null"/>.</param>
         /// <param name="jobRetryOptions">Optional retry delays and limits.</param>
+        /// <param name="credentials">Optional credential sets; when set, replaces <paramref name="username"/>/<paramref name="password"/>.</param>
         /// <returns>A started host; dispose it to stop loops and clean up.</returns>
         public static Task<ExecutionHost> CreateAsync(
             FakeTimeProvider time,
@@ -577,7 +808,8 @@ public sealed class SharedRouterCredentialTests
             string password,
             int port = 8728,
             ILogger? executorLogger = null,
-            JobRetryOptions? jobRetryOptions = null)
+            JobRetryOptions? jobRetryOptions = null,
+            List<MikroTikCredentialOptions>? credentials = null)
         {
             string root = TestHostFactory.CreateScheduledJobsRoot();
             ScheduledJobsOptions options = new()
@@ -594,8 +826,7 @@ public sealed class SharedRouterCredentialTests
             MikroTikOptions mikroTik = new()
             {
                 Enabled = enabled,
-                Username = username,
-                Password = password,
+                Credentials = credentials ?? [new() { Username = username, Password = password }],
                 Port = port,
                 ConnectionTimeout = TimeSpan.FromSeconds(10),
                 ReconnectInterval = TimeSpan.FromSeconds(30),

@@ -42,14 +42,16 @@ Do not commit real credentials. Use placeholders in repository files.
 | Key | Default | Purpose |
 |---|---|---|
 | `Enabled` | `false` | When false, no API connections for scheduled jobs |
-| `Username` / `Password` | placeholders | Shared RouterOS API credentials |
+| `Credentials` | one placeholder set | Ordered array of `{ Username, Password }` shared RouterOS API credential sets |
 | `Port` | `8728` | API port |
 | `ConnectionTimeout` | `00:00:10` | Connect+login timeout |
 | `ReconnectInterval` | `00:00:30` | **Reserved / unused** for reconnect behaviour (validated `> 0` only). Post-reboot polling uses `FirmwareUpgrade:ReconnectInterval`. |
 
 **Independence:** `Mikrotik:Enabled` and `FirmwareUpgrade:Enabled` are separate gates.
 
-**Credentials:** `AppSettingsRouterCredentialResolver` returns the shared username/password for every job. CSV files must not contain credentials. Missing/empty configured credentials fail closed at execution. No environment-variable or external secrets-manager architecture is required for this milestone (optional local `appsettings.*.local.json` overrides remain supported for development).
+**Credentials:** `AppSettingsRouterCredentialResolver` returns the shared credential sets for every job, and each job tries them in order. A login refusal moves on to the next set; when every set is refused the failure is logged and the job enters the authentication retry loop, starting again from the first set on the next attempt. Connection/transport failures do not try further sets. CSV files must not contain credentials. With no complete credential set configured, jobs fail closed at execution.
+
+Configuration arrays merge by index: an overlay file (for example `appsettings.Development.local.json`) with fewer `Credentials` entries than the base file leaves the base file's extra entries in place. No environment-variable or external secrets-manager architecture is required for this milestone (optional local `appsettings.*.local.json` overrides remain supported for development).
 
 ## `ScheduledJobs`
 

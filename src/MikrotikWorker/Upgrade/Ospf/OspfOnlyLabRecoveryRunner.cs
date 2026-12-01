@@ -106,17 +106,13 @@ internal static class OspfOnlyLabRecoveryRunner
         ILoggerFactory loggerFactory = host.Services.GetRequiredService<ILoggerFactory>();
         MsLog logger = loggerFactory.CreateLogger("OspfOnlyLabRecovery");
 
-        MikrotikConnectionOptions connectionOptions = new()
-        {
-            Host = targetIp.ToString(),
-            Username = mikrotikOptions.Value.Username,
-            Password = mikrotikOptions.Value.Password,
-            Port = mikrotikOptions.Value.Port,
-        };
-
-        using ITikConnection connection = await factory
-            .CreateAsync(connectionOptions, cancellationToken)
+        (ITikConnection authenticated, RouterCredentials credentials) = await ConnectWithCredentialFallbackAsync(
+                factory,
+                targetIp.ToString(),
+                mikrotikOptions.Value,
+                cancellationToken)
             .ConfigureAwait(false);
+        using ITikConnection connection = authenticated;
 
         MikrotikDeviceInfo info = await deviceInfoReader
             .ReadDeviceInfoAsync(connection, targetIp.ToString(), cancellationToken)
@@ -249,8 +245,8 @@ internal static class OspfOnlyLabRecoveryRunner
                 connection,
                 job,
                 info,
-                mikrotikOptions.Value.Username,
-                mikrotikOptions.Value.Password,
+                credentials.Username,
+                credentials.Password,
                 cancellationToken)
             .ConfigureAwait(false);
 
@@ -618,8 +614,8 @@ internal static class OspfOnlyLabRecoveryRunner
                 connection,
                 job,
                 postOspf,
-                mikrotikOptions.Value.Username,
-                mikrotikOptions.Value.Password,
+                credentials.Username,
+                credentials.Password,
                 cancellationToken)
             .ConfigureAwait(false);
 
@@ -833,12 +829,50 @@ internal static class OspfOnlyLabRecoveryRunner
             return "Mikrotik:Enabled must be true.";
         }
 
-        if (string.IsNullOrWhiteSpace(mikrotik.Username) || string.IsNullOrEmpty(mikrotik.Password))
+        if (AppSettingsRouterCredentialResolver.GetConfiguredCredentials(mikrotik).Count == 0)
         {
             return "Mikrotik credentials are required.";
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// Connects to <paramref name="host"/> trying each configured credential set in order; an
+    /// authentication refusal moves on to the next set, any other failure is rethrown.
+    /// </summary>
+    private static async Task<(ITikConnection Connection, RouterCredentials Credentials)> ConnectWithCredentialFallbackAsync(
+        IMikrotikConnectionFactory factory,
+        string host,
+        MikroTikOptions mikrotik,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<RouterCredentials> credentialSets =
+            AppSettingsRouterCredentialResolver.GetConfiguredCredentials(mikrotik);
+        for (int index = 0; ; index++)
+        {
+            RouterCredentials candidate = credentialSets[index];
+            try
+            {
+                ITikConnection connection = await factory
+                    .CreateAsync(
+                        new MikrotikConnectionOptions
+                        {
+                            Host = host,
+                            Username = candidate.Username,
+                            Password = candidate.Password,
+                            Port = mikrotik.Port,
+                        },
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                return (connection, candidate);
+            }
+            catch (Exception ex) when (
+                index < credentialSets.Count - 1
+                && MikrotikConnectFailureClassifier.Classify(ex) == MikrotikConnectFailureClassifier.Kind.RetryableAuthentication)
+            {
+            }
+        }
     }
 
     /// <summary>Compares the router's reported identity with the pinned identity. The expected IP is accepted only for diagnostics; the connection was already made to the pinned host. Returns a mismatch description, or null when identities match.</summary>

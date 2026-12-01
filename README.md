@@ -194,14 +194,16 @@ Default and **minimum** is **12**. Raise only after considering CPU, memory, soc
 
 ### Shared RouterOS API credentials
 
-All routers use the **same** username and password from `appsettings.json`, resolved at execution time by `AppSettingsRouterCredentialResolver` (`IRouterCredentialResolver`). CSV files supply only router addresses (`routerip`) — never credentials. There is no per-router credential store and no required secrets-manager integration in this milestone.
+All routers share the same list of credential sets from `appsettings.json`, resolved at execution time by `AppSettingsRouterCredentialResolver` (`IRouterCredentialResolver`). Each job tries the sets in configured order: if the router refuses a login, the next set is tried. If every set is refused, the job logs the authentication failure and enters the authentication retry loop (`JobRetry:AuthenticationRetryDelay`); the next retry starts again from the first set. A connection/transport failure does not move on to the next set — it goes straight to the connection retry. CSV files supply only router addresses (`routerip`) — never credentials. There is no per-router credential store and no required secrets-manager integration in this milestone.
 
 ```json
 {
   "Mikrotik": {
     "Enabled": false,
-    "Username": "your-router-username",
-    "Password": "your-router-password",
+    "Credentials": [
+      { "Username": "your-router-username", "Password": "your-router-password" },
+      { "Username": "fallback-username", "Password": "fallback-password" }
+    ],
     "Port": 8728,
     "ConnectionTimeout": "00:00:10",
     "ReconnectInterval": "00:00:30"
@@ -211,8 +213,8 @@ All routers use the **same** username and password from `appsettings.json`, reso
 
 | Setting | Role |
 |---|---|
-| `Enabled` | When `false`, jobs fail closed without opening API connections. When `true`, shared credentials are required at startup. |
-| `Username` / `Password` | Shared RouterOS API account for every scheduled router |
+| `Enabled` | When `false`, jobs fail closed without opening API connections. When `true`, at least one complete credential set is required at startup. |
+| `Credentials` | Ordered array of `{ Username, Password }` RouterOS API accounts tried for every scheduled router |
 | `Port` | Default RouterOS API TCP port (8728) |
 | `ConnectionTimeout` | TCP connect + login handshake timeout |
 
@@ -304,7 +306,7 @@ Explicitly authorised inventory collection from real routers. **Read-only only**
 1. CLI: `--audit-package-compatibility-live`
 2. Config: `LivePackageCompatibilityAudit:Enabled=true` (default `false`)
 
-Credentials alone never authorise live audit. Shared `Mikrotik:Username` / `Mikrotik:Password` are used; the input CSV must not contain credential columns.
+Credentials alone never authorise live audit. The shared `Mikrotik:Credentials` sets are used (tried in order while a router refuses login); the input CSV must not contain credential columns.
 
 ```powershell
 dotnet run --project src/MikrotikWorker -- `
@@ -509,8 +511,9 @@ Console output goes to the service journal when running under systemd. Prefer th
   },
   "Mikrotik": {
     "Enabled": false,
-    "Username": "your-router-username",
-    "Password": "your-router-password",
+    "Credentials": [
+      { "Username": "your-router-username", "Password": "your-router-password" }
+    ],
     "Port": 8728,
     "ConnectionTimeout": "00:00:10",
     "ReconnectInterval": "00:00:30"

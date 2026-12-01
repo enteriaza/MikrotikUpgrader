@@ -140,8 +140,9 @@ public sealed class MikrotikWorkerIntegrationTests
             Assert.NotNull(client);
             Assert.False(options.Value.Enabled);
             Assert.Equal(8728, options.Value.Port);
-            Assert.False(string.IsNullOrWhiteSpace(options.Value.Username));
-            Assert.False(string.IsNullOrEmpty(options.Value.Password));
+            MikroTikCredentialOptions credential = Assert.Single(options.Value.Credentials);
+            Assert.False(string.IsNullOrWhiteSpace(credential.Username));
+            Assert.False(string.IsNullOrEmpty(credential.Password));
             Assert.IsType<AppSettingsRouterCredentialResolver>(credentials);
             Assert.Same(client, worker.ApiClient);
         }

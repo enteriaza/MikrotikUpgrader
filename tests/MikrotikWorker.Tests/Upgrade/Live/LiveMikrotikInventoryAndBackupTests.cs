@@ -63,7 +63,7 @@ public sealed class LiveMikrotikInventoryAndBackupTests
                 new MikrotikConnectionOptions
                 {
                     Host = LiveHost,
-                    Username = mikrotik.Username,
+                    Username = mikrotik.Credentials[0].Username,
                     Password = password,
                     Port = mikrotik.Port,
                 },
@@ -210,7 +210,7 @@ public sealed class LiveMikrotikInventoryAndBackupTests
                 new MikrotikConnectionOptions
                 {
                     Host = LiveHost,
-                    Username = mikrotik.Username,
+                    Username = mikrotik.Credentials[0].Username,
                     Password = password,
                     Port = mikrotik.Port,
                 },
@@ -232,7 +232,7 @@ public sealed class LiveMikrotikInventoryAndBackupTests
         };
 
         DeviceBackupResult result = await backupService
-            .CreatePreUpgradeBackupAsync(connection, job, info, mikrotik.Username, password, cts.Token)
+            .CreatePreUpgradeBackupAsync(connection, job, info, mikrotik.Credentials[0].Username, password, cts.Token)
             .WaitAsync(TimeSpan.FromMinutes(2), cts.Token);
 
         Assert.True(result.Succeeded, result.FailureReason);
@@ -302,9 +302,10 @@ public sealed class LiveMikrotikInventoryAndBackupTests
         MikroTikOptions mikrotik = new();
         configuration.GetSection(MikroTikOptions.SectionName).Bind(mikrotik);
         Assert.True(mikrotik.Enabled);
-        Assert.False(string.IsNullOrWhiteSpace(mikrotik.Username));
-        Assert.False(string.IsNullOrEmpty(mikrotik.Password));
-        return (mikrotik, mikrotik.Password);
+        Assert.NotEmpty(mikrotik.Credentials);
+        Assert.False(string.IsNullOrWhiteSpace(mikrotik.Credentials[0].Username));
+        Assert.False(string.IsNullOrEmpty(mikrotik.Credentials[0].Password));
+        return (mikrotik, mikrotik.Credentials[0].Password);
     }
 
     /// <summary>

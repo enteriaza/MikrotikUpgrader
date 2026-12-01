@@ -81,8 +81,7 @@ internal static class SchedulerExecutionTestHost
         MikroTikOptions mikroTik = mikroTikOptions ?? new MikroTikOptions
         {
             Enabled = mikroTikEnabled,
-            Username = "shared-user",
-            Password = "shared-pass",
+            Credentials = [new() { Username = "shared-user", Password = "shared-pass" }],
             Port = 8728,
             ConnectionTimeout = TimeSpan.FromSeconds(10),
             ReconnectInterval = TimeSpan.FromSeconds(30),

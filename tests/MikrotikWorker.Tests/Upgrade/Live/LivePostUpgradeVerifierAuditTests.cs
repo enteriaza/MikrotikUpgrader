@@ -78,8 +78,8 @@ public sealed class LivePostUpgradeVerifierAuditTests
             string.Equals(config["FirmwareUpgrade:Enabled"], "true", StringComparison.OrdinalIgnoreCase),
             "FirmwareUpgrade:Enabled must remain false for this audit.");
 
-        string username = config["Mikrotik:Username"] ?? string.Empty;
-        string password = config["Mikrotik:Password"] ?? string.Empty;
+        string username = config["Mikrotik:Credentials:0:Username"] ?? string.Empty;
+        string password = config["Mikrotik:Credentials:0:Password"] ?? string.Empty;
         int port = int.TryParse(config["Mikrotik:Port"], out int p) ? p : 8728;
         Assert.False(string.IsNullOrWhiteSpace(username));
         Assert.False(string.IsNullOrWhiteSpace(password));
@@ -89,8 +89,7 @@ public sealed class LivePostUpgradeVerifierAuditTests
             Options.Create(new MikroTikOptions
             {
                 Enabled = true,
-                Username = username,
-                Password = password,
+                Credentials = [new() { Username = username, Password = password }],
                 Port = port,
             }),
             NullLogger<MikrotikApiClient>.Instance);

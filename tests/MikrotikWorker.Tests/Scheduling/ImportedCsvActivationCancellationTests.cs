@@ -659,8 +659,7 @@ public sealed class ImportedCsvActivationCancellationTests
             MikroTikOptions mikroTik = new()
             {
                 Enabled = mikroTikEnabled,
-                Username = "u",
-                Password = "p",
+                Credentials = [new() { Username = "u", Password = "p" }],
                 Port = 8728,
                 ConnectionTimeout = TimeSpan.FromSeconds(10),
                 ReconnectInterval = TimeSpan.FromSeconds(30),

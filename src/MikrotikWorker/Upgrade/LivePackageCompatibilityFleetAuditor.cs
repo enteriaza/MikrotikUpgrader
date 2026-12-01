@@ -94,10 +94,12 @@ internal sealed class LivePackageCompatibilityFleetAuditor(
         LivePackageCompatibilityAuditOptions live = liveOptions.Value;
         MikroTikOptions mikrotik = mikroTikOptions.Value;
 
-        if (string.IsNullOrWhiteSpace(mikrotik.Username) || string.IsNullOrEmpty(mikrotik.Password))
+        IReadOnlyList<RouterCredentials> credentialSets =
+            AppSettingsRouterCredentialResolver.GetConfiguredCredentials(mikrotik);
+        if (credentialSets.Count == 0)
         {
             throw new InvalidOperationException(
-                "Live package compatibility audit requires shared Mikrotik:Username and Mikrotik:Password. Credentials are never taken from the CSV.");
+                "Live package compatibility audit requires at least one shared Mikrotik:Credentials set. Credentials are never taken from the CSV.");
         }
 
         TimeSpan connectionTimeout = live.ConnectionTimeout ?? mikrotik.ConnectionTimeout;
@@ -153,8 +155,7 @@ internal sealed class LivePackageCompatibilityFleetAuditor(
 
             tasks.Add(AuditOneAsync(
                 target,
-                mikrotik.Username,
-                mikrotik.Password,
+                credentialSets,
                 mikrotik.Port,
                 connectionTimeout,
                 gate,
@@ -272,8 +273,7 @@ internal sealed class LivePackageCompatibilityFleetAuditor(
     /// Cancellation, deadline expiry, and unexpected failures are recorded rather than thrown.
     /// </summary>
     /// <param name="target">Valid, unique router to audit.</param>
-    /// <param name="username">Shared RouterOS user name.</param>
-    /// <param name="password">Shared RouterOS password.</param>
+    /// <param name="credentialSets">Shared RouterOS credential sets, tried in order while authentication fails.</param>
     /// <param name="port">RouterOS API port.</param>
     /// <param name="connectionTimeout">Per-router connection timeout.</param>
     /// <param name="gate">Semaphore bounding concurrent connections.</param>
@@ -283,8 +283,7 @@ internal sealed class LivePackageCompatibilityFleetAuditor(
     /// <param name="callerToken">Caller cancellation token, used to classify cancellation.</param>
     private async Task AuditOneAsync(
         LiveAuditRouterInput target,
-        string username,
-        string password,
+        IReadOnlyList<RouterCredentials> credentialSets,
         int port,
         TimeSpan connectionTimeout,
         SemaphoreSlim gate,
@@ -313,16 +312,25 @@ internal sealed class LivePackageCompatibilityFleetAuditor(
 
         try
         {
-            ReadOnlyInventoryCollectionResult collection = await collector
-                .CollectAsync(
-                    ip,
-                    username,
-                    password,
-                    port,
-                    connectionTimeout,
-                    target.RouterName,
-                    fleetToken)
-                .ConfigureAwait(false);
+            ReadOnlyInventoryCollectionResult collection = null!;
+            foreach (RouterCredentials credentials in credentialSets)
+            {
+                collection = await collector
+                    .CollectAsync(
+                        ip,
+                        credentials.Username,
+                        credentials.Password,
+                        port,
+                        connectionTimeout,
+                        target.RouterName,
+                        fleetToken)
+                    .ConfigureAwait(false);
+
+                if (collection.CollectionStatus != LiveInventoryCollectionStatus.AuthenticationFailed)
+                {
+                    break;
+                }
+            }
 
             // Fleet-level cancel/deadline surfaced through the collector as Cancelled/TimedOut.
             // Remap so deadline vs user-cancel is preserved; leave per-router connection timeouts alone.

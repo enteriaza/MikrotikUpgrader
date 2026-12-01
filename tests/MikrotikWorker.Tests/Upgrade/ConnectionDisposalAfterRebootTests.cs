@@ -639,10 +639,10 @@ public sealed class ConnectionDisposalAfterRebootTests
     private sealed class StaticCredentials : IRouterCredentialResolver
     {
         /// <summary>Returns the fixed test credentials.</summary>
-        public ValueTask<RouterCredentials?> ResolveAsync(
+        public ValueTask<IReadOnlyList<RouterCredentials>> ResolveAsync(
             MikrotikScheduledJob job,
             CancellationToken cancellationToken) =>
-            ValueTask.FromResult<RouterCredentials?>(new RouterCredentials("admin", "secret"));
+            ValueTask.FromResult<IReadOnlyList<RouterCredentials>>([new RouterCredentials("admin", "secret")]);
     }
 
     /// <summary>Compatibility assessor that always reports ready-for-upgrade against RouterOS 7.23.8.</summary>

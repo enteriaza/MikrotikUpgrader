@@ -3,7 +3,7 @@
 //
 // Description:
 // Options bound from the "Mikrotik" configuration section for shared RouterOS API
-// credentials, default port, and connect timeouts. Device addresses come from
+// credential sets (tried in order), default port, and connect timeouts. Device addresses come from
 // scheduled CSV rows, not this section. Mikrotik:Enabled gates API connectivity
 // independently of FirmwareUpgrade:Enabled (which only controls upgrade stages).
 //
@@ -13,7 +13,7 @@ namespace MikrotikWorker.Configuration;
 
 /// <summary>
 /// Global MikroTik RouterOS API integration settings.
-/// Device addresses come from scheduled CSV rows; username/password are shared for all routers.
+/// Device addresses come from scheduled CSV rows; credential sets are shared for all routers.
 /// </summary>
 /// <remarks>
 /// <c>Mikrotik:Enabled</c> and <c>FirmwareUpgrade:Enabled</c> are independent kill-switches.
@@ -32,16 +32,10 @@ public sealed class MikroTikOptions
     public bool Enabled { get; set; }
 
     /// <summary>
-    /// Shared RouterOS API username used for every scheduled router.
-    /// Defaults to empty; required when <see cref="Enabled"/> is true.
+    /// Shared RouterOS API credential sets used for every scheduled router, tried in order
+    /// until one authenticates. At least one complete set is required when <see cref="Enabled"/> is true.
     /// </summary>
-    public string Username { get; set; } = string.Empty;
-
-    /// <summary>
-    /// Shared RouterOS API password used for every scheduled router.
-    /// Defaults to empty; required when <see cref="Enabled"/> is true.
-    /// </summary>
-    public string Password { get; set; } = string.Empty;
+    public List<MikroTikCredentialOptions> Credentials { get; set; } = [];
 
     /// <summary>
     /// Default RouterOS API TCP port used when a device connection omits an explicit port.

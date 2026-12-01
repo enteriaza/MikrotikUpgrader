@@ -729,8 +729,7 @@ public sealed class LivePackageCompatibilitySecurityReviewTests
             }),
             Options.Create(new MikroTikOptions
             {
-                Username = "admin",
-                Password = "secret",
+                Credentials = [new() { Username = "admin", Password = "secret" }],
                 Port = 8728,
                 ConnectionTimeout = TimeSpan.FromSeconds(5),
             }),

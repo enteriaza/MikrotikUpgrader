@@ -3,7 +3,7 @@
 //
 // Description:
 // Executes one dispatched router job: window/abort checks, credential resolve,
-// connect/login (with transient JobRetry), device info, pre-flight, compatibility
+// connect/login trying each credential set in order (with transient JobRetry), device info, pre-flight, compatibility
 // assessment, upgrade workflow, disconnect, and terminal outcome mapping via the
 // scheduler completer. Owns Conn₀ disposal; upgrade-stage reconnects are not retried here.
 //
@@ -141,10 +141,10 @@ internal sealed class RouterJobExecutor(
                 logger.LogInformation("Credential resolution attempted");
             }
 
-            RouterCredentials? credentials;
+            IReadOnlyList<RouterCredentials>? credentialSets;
             try
             {
-                credentials = await ResolveCredentialsAsync(job, cancellationToken).ConfigureAwait(false);
+                credentialSets = await ResolveCredentialsAsync(job, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -152,7 +152,7 @@ internal sealed class RouterJobExecutor(
                 return;
             }
 
-            if (credentials is null)
+            if (credentialSets is null || credentialSets.Count == 0)
             {
                 logger.LogError("Credential resolution failed");
                 using (DeviceLogging.BeginServiceOnly())
@@ -175,27 +175,27 @@ internal sealed class RouterJobExecutor(
 
             using (DeviceLogging.BeginServiceOnly())
             {
-                logger.LogInformation("Credential resolution successful");
+                logger.LogInformation(
+                    "Credential resolution successful ({CredentialSetCount} credential sets)",
+                    credentialSets.Count);
             }
 
-            MikrotikConnectionOptions connectionOptions = new()
-            {
-                Host = job.RouterIp.ToString(),
-                Username = credentials.Username,
-                Password = credentials.Password,
-            };
+            string host = job.RouterIp.ToString();
 
             logger.LogInformation("Connection attempt started");
 
             ITikConnection? connection = null;
+            RouterCredentials credentials;
             try
             {
                 // Connect/login only — transient retry applies exclusively to this boundary.
                 // Upgrade-stage reconnects are owned by the upgrade executor and are not retried here.
                 try
                 {
-                    connection = await connectionFactory
-                        .CreateAsync(connectionOptions, cancellationToken)
+                    (connection, credentials) = await ConnectWithCredentialFallbackAsync(
+                            host,
+                            credentialSets,
+                            cancellationToken)
                         .ConfigureAwait(false);
                 }
                 catch (Exception connectEx)
@@ -226,7 +226,7 @@ internal sealed class RouterJobExecutor(
                 try
                 {
                     deviceInfo = await deviceInfoReader
-                        .ReadDeviceInfoAsync(connection, connectionOptions.Host, cancellationToken)
+                        .ReadDeviceInfoAsync(connection, host, cancellationToken)
                         .ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -264,7 +264,7 @@ internal sealed class RouterJobExecutor(
                     deviceInfo.Uptime);
 
                 MikrotikPreflightResult preflight = MikrotikPreflightResult.FromDeviceInfo(
-                    connectionOptions.Host,
+                    host,
                     deviceInfo,
                     timeProvider.GetUtcNow(),
                     stopwatch.Elapsed);
@@ -297,7 +297,7 @@ internal sealed class RouterJobExecutor(
                     v7Target?.VersionText ?? "(unavailable)");
 
                 DeviceCompatibilityAssessment assessment = compatibilityAssessor.Assess(
-                    connectionOptions.Host,
+                    host,
                     deviceInfo,
                     timeProvider.GetUtcNow());
 
@@ -789,9 +789,67 @@ internal sealed class RouterJobExecutor(
     }
 
     /// <summary>
-    /// Resolves credentials for the job; returns null on non-cancel failure (caller marks Failed).
+    /// Opens Conn₀ trying each credential set in order. An authentication refusal moves on to the
+    /// next set; any other failure is rethrown immediately. When every set is refused, the last
+    /// authentication exception is rethrown so the caller schedules the authentication retry.
     /// </summary>
-    private async Task<RouterCredentials?> ResolveCredentialsAsync(
+    /// <returns>The authenticated connection and the credential set that succeeded.</returns>
+    private async Task<(ITikConnection Connection, RouterCredentials Credentials)> ConnectWithCredentialFallbackAsync(
+        string host,
+        IReadOnlyList<RouterCredentials> credentialSets,
+        CancellationToken cancellationToken)
+    {
+        for (int index = 0; ; index++)
+        {
+            RouterCredentials candidate = credentialSets[index];
+            int setNumber = index + 1;
+            try
+            {
+                ITikConnection connection = await connectionFactory
+                    .CreateAsync(
+                        new MikrotikConnectionOptions
+                        {
+                            Host = host,
+                            Username = candidate.Username,
+                            Password = candidate.Password,
+                        },
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (credentialSets.Count > 1)
+                {
+                    logger.LogInformation(
+                        "Authenticated using credential set {CredentialSet} of {CredentialSetCount}",
+                        setNumber,
+                        credentialSets.Count);
+                }
+
+                return (connection, candidate);
+            }
+            catch (Exception ex) when (
+                MikrotikConnectFailureClassifier.Classify(ex) == MikrotikConnectFailureClassifier.Kind.RetryableAuthentication)
+            {
+                if (setNumber < credentialSets.Count)
+                {
+                    logger.LogWarning(
+                        "Authentication failed using credential set {CredentialSet} of {CredentialSetCount}; trying next credential set",
+                        setNumber,
+                        credentialSets.Count);
+                    continue;
+                }
+
+                logger.LogError(
+                    "Authentication failed using all {CredentialSetCount} credential sets",
+                    credentialSets.Count);
+                throw;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Resolves credential sets for the job; returns null on non-cancel failure (caller marks Failed).
+    /// </summary>
+    private async Task<IReadOnlyList<RouterCredentials>?> ResolveCredentialsAsync(
         MikrotikScheduledJob job,
         CancellationToken cancellationToken)
     {

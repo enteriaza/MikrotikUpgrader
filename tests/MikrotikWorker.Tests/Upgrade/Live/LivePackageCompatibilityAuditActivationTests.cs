@@ -130,8 +130,8 @@ public sealed class LivePackageCompatibilityAuditActivationTests
                         new Dictionary<string, string?>
                         {
                             ["LivePackageCompatibilityAudit:Enabled"] = "false",
-                            ["Mikrotik:Username"] = "must-not-connect",
-                            ["Mikrotik:Password"] = "must-not-connect",
+                            ["Mikrotik:Credentials:0:Username"] = "must-not-connect",
+                            ["Mikrotik:Credentials:0:Password"] = "must-not-connect",
                         });
                 });
             Assert.Equal(2, code);

@@ -81,9 +81,10 @@ public sealed class LiveMikrotikUpgradeTests
         MikroTikOptions mikrotik = new();
         configuration.GetSection(MikroTikOptions.SectionName).Bind(mikrotik);
         Assert.True(mikrotik.Enabled);
-        Assert.False(string.IsNullOrWhiteSpace(mikrotik.Username));
-        Assert.False(string.IsNullOrEmpty(mikrotik.Password));
-        string password = mikrotik.Password;
+        Assert.NotEmpty(mikrotik.Credentials);
+        Assert.False(string.IsNullOrWhiteSpace(mikrotik.Credentials[0].Username));
+        Assert.False(string.IsNullOrEmpty(mikrotik.Credentials[0].Password));
+        string password = mikrotik.Credentials[0].Password;
 
         Assert.True(await IsTcpReachableAsync(LiveHost, mikrotik.Port, TimeSpan.FromSeconds(3)), "API port unreachable");
         Assert.True(await IsTcpReachableAsync(LiveHost, 22, TimeSpan.FromSeconds(3)), "SSH/SFTP port unreachable — stop");
@@ -205,7 +206,7 @@ public sealed class LiveMikrotikUpgradeTests
         MikrotikConnectionOptions connectionOptions = new()
         {
             Host = LiveHost,
-            Username = mikrotik.Username,
+            Username = mikrotik.Credentials[0].Username,
             Password = password,
             Port = mikrotik.Port,
         };
@@ -298,7 +299,7 @@ public sealed class LiveMikrotikUpgradeTests
                     job,
                     beforeInfo,
                     assessment,
-                    mikrotik.Username,
+                    mikrotik.Credentials[0].Username,
                     password,
                     static () => true,
                     CancellationToken.None);
