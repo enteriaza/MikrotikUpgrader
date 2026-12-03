@@ -18,6 +18,7 @@ using MikrotikWorker.Scheduling;
 using MikrotikWorker.Upgrade;
 using MikrotikWorker.Upgrade.Ospf;
 using tik4net;
+using tik4net.Testing;
 
 namespace MikrotikWorker.Tests.Upgrade;
 /// <summary>
@@ -1736,6 +1737,309 @@ public sealed class TwoStageUpgradeWorkflowTests
     }
 
     /// <summary>
+    /// Regression for BH04.POP136.092.KlerkskraalDam-Klerkskraal: after v6 stepping the v6 route table holds an
+    /// OSPF-learned route, so OSPF migration is required, but OSPF capture or plan validation fails.
+    /// Expected: the RouterOS 7 package is still fetched and installed (two reboots, 7.23.8 observed); the result
+    /// reports the OSPF failure with CompletedStage RouterOs7 and OspfMigration Failed; OSPF apply and RouterBOARD
+    /// upgrade are not attempted and the job does not map to success.
+    /// </summary>
+    [Theory]
+    [InlineData(UpgradeOutcome.OspfPlanValidationFailed)]
+    [InlineData(UpgradeOutcome.OspfCaptureFailed)]
+    public async Task OspfRoutesPresent_OspfGateFailure_StillUpgradesToV7_ReportsOspfFailure(UpgradeOutcome gateFailure)
+    {
+        const string identity = "BH04.POP136.092.KlerkskraalDam-Klerkskraal";
+        StageTrackingOps ops = new(identity)
+        {
+            VersionsAfterReboot = ["6.49.23", "7.23.8"],
+        };
+        CountingBackup backup = new();
+        TrackingOspfMigrationService ospf = new()
+        {
+            DetectFromRouteTable = true,
+            CaptureResult = (job, id, version, arch) => gateFailure == UpgradeOutcome.OspfCaptureFailed
+                ? OspfGateResult.CaptureFailed("forced capture failure")
+                : OspfGateResult.ValidationFailed(
+                    "Loopback interface is missing",
+                    PassingOspfMigrationService.CreateMinimalValidPlan(job, id, version, arch)),
+        };
+        ScriptedMikrotikConnectionFactory reconnect = new(_ => WithRouteTable(
+            FakeMikrotikConnections.CreateFullyPopulated(identity: identity, version: "6.49.23"),
+            ConnectedRoute(),
+            OspfRoute()));
+        RouterOsV6UpgradeExecutor executor = CreateTwoStageExecutor(ops, backup, CreateFirmwareRootWithV6AndV7(), reconnect, ospf: ospf);
+
+        UpgradeExecutionResult result = await executor.ExecuteAsync(
+            FakeMikrotikConnections.CreateFullyPopulated(identity: identity, version: "6.49.10"),
+            CreateJob(),
+            CreateDevice(identity, "6.49.10"),
+            CreateAssessment(DeviceAssessmentStatus.ReadyForUpgrade, "6.49.23"),
+            "admin",
+            "secret",
+            static () => true,
+            CancellationToken.None);
+
+        Assert.Equal(gateFailure, result.Outcome);
+        Assert.Equal(UpgradeCompletedStages.RouterOs7, result.CompletedStage);
+        Assert.Equal("7.23.8", result.PostUpgradeVersion);
+        Assert.Equal(OspfMigrationStatus.Failed, result.OspfMigration);
+        Assert.Contains("RouterOS 7 upgrade to 7.23.8 verified", result.Detail, StringComparison.Ordinal);
+        Assert.Contains(ops.FetchedFiles, f => f.Contains("7.23.8", StringComparison.Ordinal));
+        Assert.Equal(2, ops.RebootCount);
+        Assert.Equal(1, ospf.DetectCount);
+        Assert.Equal(1, ospf.CaptureCount);
+        Assert.Equal(0, ospf.ApplyCount);
+        Assert.Equal(0, ops.RouterboardUpgradeCount);
+        Assert.False(RouterJobExecutor.MapUpgradeOutcome(result.Outcome).Success);
+    }
+
+    /// <summary>
+    /// After v6 stepping the v6 route table holds only connected and static routes (no OSPF-learned routes).
+    /// Expected: OSPF capture, apply and static-summary redistribution are skipped; the RouterOS 7 package is
+    /// fetched and installed; the post-RouterOS-7 backup still runs before RouterBOARD; the result is
+    /// UpgradeSucceeded at RouterboardFirmware with OspfMigration NotRequired.
+    /// </summary>
+    [Fact]
+    public async Task NoOspfRoutes_SkipsOspfMigration_AndUpgradesToV7()
+    {
+        const string identity = "BH04.POP136.092.KlerkskraalDam-Klerkskraal";
+        StageTrackingOps ops = new(identity)
+        {
+            VersionsAfterReboot = ["6.49.23", "7.23.8"],
+        };
+        CountingBackup backup = new();
+        TrackingOspfMigrationService ospf = new() { DetectFromRouteTable = true };
+        RecordingStaticSummaryService summary = new(OspfStaticSummaryRedistributionResult.Ok());
+        ScriptedMikrotikConnectionFactory reconnect = new(_ => WithRouteTable(
+            FakeMikrotikConnections.CreateFullyPopulated(identity: identity, version: "6.49.23"),
+            ConnectedRoute(),
+            StaticDefaultRoute()));
+        RouterOsV6UpgradeExecutor executor = CreateTwoStageExecutor(
+            ops,
+            backup,
+            CreateFirmwareRootWithV6AndV7(),
+            reconnect,
+            summary: summary,
+            ospf: ospf);
+
+        UpgradeExecutionResult result = await executor.ExecuteAsync(
+            FakeMikrotikConnections.CreateFullyPopulated(identity: identity, version: "6.49.10"),
+            CreateJob(),
+            CreateDevice(identity, "6.49.10"),
+            CreateAssessment(DeviceAssessmentStatus.ReadyForUpgrade, "6.49.23"),
+            "admin",
+            "secret",
+            static () => true,
+            CancellationToken.None);
+
+        Assert.Equal(UpgradeOutcome.UpgradeSucceeded, result.Outcome);
+        Assert.Equal(UpgradeCompletedStages.RouterboardFirmware, result.CompletedStage);
+        Assert.Equal("7.23.8", result.PostUpgradeVersion);
+        Assert.Equal(OspfMigrationStatus.NotRequired, result.OspfMigration);
+        Assert.Contains("OSPF migration is not required", result.Detail, StringComparison.Ordinal);
+        Assert.Contains(ops.FetchedFiles, f => f.Contains("7.23.8", StringComparison.Ordinal));
+        Assert.Equal(2, ops.RebootCount);
+        Assert.Equal(3, backup.CallCount);
+        Assert.Equal(1, ospf.DetectCount);
+        Assert.Equal(0, ospf.CaptureCount);
+        Assert.Equal(0, ospf.ApplyCount);
+        Assert.Equal(0, summary.CallCount);
+    }
+
+    /// <summary>
+    /// After v6 stepping <c>/ip/route/print</c> cannot be read (trap) or returns an empty table.
+    /// Expected: the RouterOS 7 package is still fetched and installed; the result is OspfDetectionFailed with
+    /// CompletedStage RouterOs7 and OspfMigration DetectionFailed — never NotRequired — and OSPF capture/apply and
+    /// RouterBOARD upgrade are not attempted.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OspfDetectionFailure_StillUpgradesToV7_ReportsDetectionFailure(bool routePrintTraps)
+    {
+        const string identity = "BH04.POP136.092.KlerkskraalDam-Klerkskraal";
+        StageTrackingOps ops = new(identity)
+        {
+            VersionsAfterReboot = ["6.49.23", "7.23.8"],
+        };
+        CountingBackup backup = new();
+        TrackingOspfMigrationService ospf = new() { DetectFromRouteTable = true };
+        ScriptedMikrotikConnectionFactory reconnect = new(_ =>
+        {
+            TikFakeConnection fake = FakeMikrotikConnections.CreateFullyPopulated(identity: identity, version: "6.49.23");
+            return routePrintTraps
+                ? fake.WithTrap(static rows => rows.First() == "/ip/route/print", "timeout")
+                : WithRouteTable(fake);
+        });
+        RouterOsV6UpgradeExecutor executor = CreateTwoStageExecutor(ops, backup, CreateFirmwareRootWithV6AndV7(), reconnect, ospf: ospf);
+
+        UpgradeExecutionResult result = await executor.ExecuteAsync(
+            FakeMikrotikConnections.CreateFullyPopulated(identity: identity, version: "6.49.10"),
+            CreateJob(),
+            CreateDevice(identity, "6.49.10"),
+            CreateAssessment(DeviceAssessmentStatus.ReadyForUpgrade, "6.49.23"),
+            "admin",
+            "secret",
+            static () => true,
+            CancellationToken.None);
+
+        Assert.Equal(UpgradeOutcome.OspfDetectionFailed, result.Outcome);
+        Assert.Equal(UpgradeCompletedStages.RouterOs7, result.CompletedStage);
+        Assert.Equal("7.23.8", result.PostUpgradeVersion);
+        Assert.Equal(OspfMigrationStatus.DetectionFailed, result.OspfMigration);
+        Assert.Contains("OSPF presence detection failed", result.Detail, StringComparison.Ordinal);
+        Assert.Contains(ops.FetchedFiles, f => f.Contains("7.23.8", StringComparison.Ordinal));
+        Assert.Equal(2, ops.RebootCount);
+        Assert.Equal(1, ospf.DetectCount);
+        Assert.Equal(0, ospf.CaptureCount);
+        Assert.Equal(0, ospf.ApplyCount);
+        Assert.Equal(0, ops.RouterboardUpgradeCount);
+        Assert.False(RouterJobExecutor.MapUpgradeOutcome(result.Outcome).Success);
+    }
+
+    /// <summary>
+    /// After v6 stepping the route table holds an OSPF-learned route and OSPF capture, apply and verify succeed.
+    /// Expected: UpgradeSucceeded at RouterboardFirmware on 7.23.8 with OspfMigration Migrated, and OSPF capture and
+    /// apply each ran once.
+    /// </summary>
+    [Fact]
+    public async Task OspfRoutesPresent_MigrationSucceeds_AndV7Succeeds_ReportsBoth()
+    {
+        const string identity = "AP01.POP001.001.access";
+        StageTrackingOps ops = new(identity)
+        {
+            VersionsAfterReboot = ["6.49.23", "7.23.8"],
+        };
+        CountingBackup backup = new();
+        TrackingOspfMigrationService ospf = new() { DetectFromRouteTable = true };
+        ScriptedMikrotikConnectionFactory reconnect = new(_ => WithRouteTable(
+            FakeMikrotikConnections.CreateFullyPopulated(identity: identity, version: "6.49.23"),
+            ConnectedRoute(),
+            OspfRoute()));
+        RouterOsV6UpgradeExecutor executor = CreateTwoStageExecutor(ops, backup, CreateFirmwareRootWithV6AndV7(), reconnect, ospf: ospf);
+
+        UpgradeExecutionResult result = await executor.ExecuteAsync(
+            FakeMikrotikConnections.CreateFullyPopulated(identity: identity, version: "6.49.10"),
+            CreateJob(),
+            CreateDevice(identity, "6.49.10"),
+            CreateAssessment(DeviceAssessmentStatus.ReadyForUpgrade, "6.49.23"),
+            "admin",
+            "secret",
+            static () => true,
+            CancellationToken.None);
+
+        Assert.Equal(UpgradeOutcome.UpgradeSucceeded, result.Outcome);
+        Assert.Equal(UpgradeCompletedStages.RouterboardFirmware, result.CompletedStage);
+        Assert.Equal("7.23.8", result.PostUpgradeVersion);
+        Assert.Equal(OspfMigrationStatus.Migrated, result.OspfMigration);
+        Assert.Equal(1, ospf.DetectCount);
+        Assert.Equal(1, ospf.CaptureCount);
+        Assert.Equal(1, ospf.ApplyCount);
+    }
+
+    /// <summary>
+    /// OSPF-learned routes are present and the plan validates, the RouterOS 7 upgrade verifies, but OSPF apply fails.
+    /// Expected: OspfMigrationApplyFailed with CompletedStage RouterOs7, PostUpgradeVersion 7.23.8 and OspfMigration
+    /// Failed — distinct from success — and RouterBOARD upgrade is not attempted.
+    /// </summary>
+    [Fact]
+    public async Task OspfMigrationFailure_AfterSuccessfulV7_IsReportedDistinctly()
+    {
+        const string identity = "AP01.POP001.001.access";
+        StageTrackingOps ops = new(identity)
+        {
+            VersionsAfterReboot = ["6.49.23", "7.23.8"],
+        };
+        CountingBackup backup = new();
+        TrackingOspfMigrationService ospf = new()
+        {
+            DetectFromRouteTable = true,
+            ApplyResult = OspfApplyGateResult.Failed(
+                UpgradeOutcome.OspfMigrationApplyFailed,
+                "forced ospf apply failure"),
+        };
+        ScriptedMikrotikConnectionFactory reconnect = new(_ => WithRouteTable(
+            FakeMikrotikConnections.CreateFullyPopulated(identity: identity, version: "6.49.23"),
+            ConnectedRoute(),
+            OspfRoute()));
+        RouterOsV6UpgradeExecutor executor = CreateTwoStageExecutor(ops, backup, CreateFirmwareRootWithV6AndV7(), reconnect, ospf: ospf);
+
+        UpgradeExecutionResult result = await executor.ExecuteAsync(
+            FakeMikrotikConnections.CreateFullyPopulated(identity: identity, version: "6.49.10"),
+            CreateJob(),
+            CreateDevice(identity, "6.49.10"),
+            CreateAssessment(DeviceAssessmentStatus.ReadyForUpgrade, "6.49.23"),
+            "admin",
+            "secret",
+            static () => true,
+            CancellationToken.None);
+
+        Assert.Equal(UpgradeOutcome.OspfMigrationApplyFailed, result.Outcome);
+        Assert.Equal(UpgradeCompletedStages.RouterOs7, result.CompletedStage);
+        Assert.Equal("7.23.8", result.PostUpgradeVersion);
+        Assert.Equal(OspfMigrationStatus.Failed, result.OspfMigration);
+        Assert.Contains(ops.FetchedFiles, f => f.Contains("7.23.8", StringComparison.Ordinal));
+        Assert.Equal(1, ospf.ApplyCount);
+        Assert.Equal(0, ops.RouterboardUpgradeCount);
+        Assert.False(RouterJobExecutor.MapUpgradeOutcome(result.Outcome).Success);
+    }
+
+    /// <summary>Adds a scripted <c>/ip/route/print</c> response with the given rows to a fake connection.</summary>
+    private static TikFakeConnection WithRouteTable(TikFakeConnection fake, params Dictionary<string, string>[] routes) =>
+        fake.WithResponse(
+            static rows => rows.First() == "/ip/route/print",
+            [
+                .. routes.Select(static r => (ITikSentence)new TikFakeReSentence(r)),
+                new TikFakeDoneSentence(),
+            ]);
+
+    /// <summary>RouterOS v6 API row for a connected (ADC) route.</summary>
+    private static Dictionary<string, string> ConnectedRoute() => new()
+    {
+        [".id"] = "*1",
+        ["dst-address"] = "10.0.0.0/24",
+        ["pref-src"] = "10.0.0.50",
+        ["gateway"] = "ether1",
+        ["distance"] = "0",
+        ["scope"] = "10",
+        ["active"] = "true",
+        ["dynamic"] = "true",
+        ["connect"] = "true",
+        ["disabled"] = "false",
+    };
+
+    /// <summary>RouterOS v6 API row for a static (AS) default route.</summary>
+    private static Dictionary<string, string> StaticDefaultRoute() => new()
+    {
+        [".id"] = "*2",
+        ["dst-address"] = "0.0.0.0/0",
+        ["gateway"] = "10.0.0.1",
+        ["distance"] = "1",
+        ["scope"] = "30",
+        ["target-scope"] = "10",
+        ["active"] = "true",
+        ["static"] = "true",
+        ["disabled"] = "false",
+    };
+
+    /// <summary>RouterOS v6 API row for an OSPF-learned (ADo) route.</summary>
+    private static Dictionary<string, string> OspfRoute() => new()
+    {
+        [".id"] = "*3",
+        ["dst-address"] = "10.16.0.11/32",
+        ["gateway"] = "10.0.0.1",
+        ["distance"] = "110",
+        ["scope"] = "20",
+        ["target-scope"] = "10",
+        ["ospf-metric"] = "20",
+        ["ospf-type"] = "intra-area",
+        ["active"] = "true",
+        ["dynamic"] = "true",
+        ["ospf"] = "true",
+        ["disabled"] = "false",
+    };
+
+    /// <summary>
     /// Builds a <see cref="RouterOsV6UpgradeExecutor"/> wired to the supplied fakes with short test timeouts. Unless
     /// overridden, reconnects throw, the RouterOS 7 target is 7.23.8, and the OSPF migration and static-summary
     /// services always pass; the verify timeout is capped at the reboot timeout.
@@ -1868,8 +2172,35 @@ public sealed class TwoStageUpgradeWorkflowTests
         public OspfApplyGateResult? ApplyResult { get; init; }
         /// <summary>Optional callback invoked on each apply before the result is produced.</summary>
         public Action? OnApply { get; init; }
+        /// <summary>
+        /// When true, <see cref="DetectOspfPresenceAsync"/> runs the production route-table detector against the
+        /// live connection's scripted <c>/ip/route/print</c>; otherwise it reports OSPF routes present.
+        /// </summary>
+        public bool DetectFromRouteTable { get; init; }
+        /// <summary>
+        /// When set, returns a failed capture/validation gate built from the job, identity, version and architecture.
+        /// </summary>
+        public Func<MikrotikScheduledJob, string, string, string?, OspfGateResult>? CaptureResult { get; init; }
+        /// <summary>Number of OSPF-presence gate reads.</summary>
+        public int DetectCount { get; private set; }
+        /// <summary>Number of OSPF capture/validate calls.</summary>
+        public int CaptureCount { get; private set; }
 
-        /// <summary>Delegates to the passing inner service without recording.</summary>
+        /// <summary>
+        /// Counts the read and classifies the scripted route table when <see cref="DetectFromRouteTable"/> is set;
+        /// otherwise returns the inner "OSPF routes present" result.
+        /// </summary>
+        public Task<OspfPresenceResult> DetectOspfPresenceAsync(
+            ITikConnection connection,
+            CancellationToken cancellationToken)
+        {
+            DetectCount++;
+            return DetectFromRouteTable
+                ? OspfRoutePresenceDetector.DetectAsync(connection, cancellationToken)
+                : _inner.DetectOspfPresenceAsync(connection, cancellationToken);
+        }
+
+        /// <summary>Counts the call and returns <see cref="CaptureResult"/> or delegates to the passing inner service.</summary>
         public Task<OspfGateResult> CaptureAndValidateAsync(
             ITikConnection connection,
             MikrotikScheduledJob job,
@@ -1877,8 +2208,15 @@ public sealed class TwoStageUpgradeWorkflowTests
             string routerOsVersion,
             string? architecture,
             bool persistPlan,
-            CancellationToken cancellationToken) =>
-            _inner.CaptureAndValidateAsync(
+            CancellationToken cancellationToken)
+        {
+            CaptureCount++;
+            if (CaptureResult is not null)
+            {
+                return Task.FromResult(CaptureResult(job, identity, routerOsVersion, architecture));
+            }
+
+            return _inner.CaptureAndValidateAsync(
                 connection,
                 job,
                 identity,
@@ -1886,6 +2224,7 @@ public sealed class TwoStageUpgradeWorkflowTests
                 architecture,
                 persistPlan,
                 cancellationToken);
+        }
 
         /// <summary>
         /// Records the apply (count, timeline, callback) and returns <see cref="ApplyResult"/> when set, otherwise

@@ -4,9 +4,10 @@
 // Description:
 // Orchestrates the multi-stage RouterOS upgrade workflow for a single scheduled
 // job: policy gates, UpgradeStarted CSV boundary, legacy FleetUpgrade cleanup,
-// optional v6 stepping, OSPF capture/validate, RouterOS 7 package stage,
-// verified backup before OSPF mutation, OSPF apply/verify, optional static-
-// summary redistribution, and RouterBOARD firmware. Owns intermediate
+// optional v6 stepping, OSPF-presence gate (/ip/route) and capture/validate,
+// RouterOS 7 package stage (never suppressed by OSPF failures), verified backup
+// before OSPF mutation, OSPF apply/verify, optional static-summary
+// redistribution, and RouterBOARD firmware. Owns intermediate
 // post-reboot connections; never disposes the caller-owned Conn₀.
 //
 // -----------------------------------------------------------------------------
@@ -261,35 +262,74 @@ internal sealed class RouterOsV6UpgradeExecutor(
             // Eligible devices always proceed to the configured RouterOS 7 target.
             bool willEnterV7Stage = classification.ShouldUpgradeToV7;
 
+            // OSPF-presence gate: on RouterOS 6, only OSPF-learned routes in /ip/route make migration
+            // required. RouterOS 7 sources keep OSPF migration required.
+            bool workingIsV6 = RouterOsVersion.TryParse(workingDevice.Version, out RouterOsVersion parsedWorking)
+                               && parsedWorking.IsV6;
+            OspfPresenceResult? ospfPresence = workingIsV6
+                ? await ospfMigrationService
+                    .DetectOspfPresenceAsync(live, cancellationToken)
+                    .ConfigureAwait(false)
+                : null;
+            bool ospfMigrationRequired = ospfPresence is null
+                                         || ospfPresence.Status == OspfPresenceStatus.OspfRoutesPresent;
+
+            // OSPF failures before the RouterOS 7 stage are recorded here and reported after the
+            // RouterOS 7 attempt; they never prevent that attempt.
             OspfMigrationPlan? ospfPlan = null;
-            OspfGateResult ospfGate = await ospfMigrationService
-                .CaptureAndValidateAsync(
-                    live,
-                    job,
-                    liveIdentity,
-                    workingDevice.Version,
-                    workingDevice.ArchitectureName,
-                    persistPlan: willEnterV7Stage,
-                    cancellationToken)
-                .ConfigureAwait(false);
-            if (!ospfGate.Succeeded)
+            UpgradeOutcome? ospfFailureOutcome = null;
+            string? ospfFailureDetail = null;
+            OspfMigrationStatus ospfStatus = OspfMigrationStatus.NotEvaluated;
+
+            if (ospfPresence?.Status == OspfPresenceStatus.DetectionFailed)
             {
                 ospfMigrationService.DeletePlan(job);
-                return new UpgradeExecutionResult
+                ospfFailureOutcome = UpgradeOutcome.OspfDetectionFailed;
+                ospfFailureDetail = ospfPresence.Detail;
+                ospfStatus = OspfMigrationStatus.DetectionFailed;
+            }
+            else if (!ospfMigrationRequired)
+            {
+                ospfMigrationService.DeletePlan(job);
+                ospfStatus = OspfMigrationStatus.NotRequired;
+                logger.LogInformation(
+                    "OSPF migration not required; skipping OSPF capture and migration. {Detail}",
+                    ospfPresence!.Detail);
+            }
+            else
+            {
+                OspfGateResult ospfGate = await ospfMigrationService
+                    .CaptureAndValidateAsync(
+                        live,
+                        job,
+                        liveIdentity,
+                        workingDevice.Version,
+                        workingDevice.ArchitectureName,
+                        persistPlan: willEnterV7Stage,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                if (ospfGate.Succeeded)
                 {
-                    Outcome = ospfGate.FailureOutcome ?? UpgradeOutcome.OspfPlanValidationFailed,
-                    Detail = ospfGate.Detail,
-                    PostUpgradeVersion = workingDevice.Version,
-                    PostUpgradeArchitecture = workingDevice.ArchitectureName,
-                    RebootInitiated = rebootInitiated,
-                    CompletedStage = completedAfterV6,
-                };
+                    ospfPlan = ospfGate.Plan;
+                    // Persist only when the v7 stage may run; always delete on every terminal path
+                    // (including cancellation) via finally when a plan may exist on disk.
+                    deleteOspfPlanInFinally = willEnterV7Stage;
+                }
+                else
+                {
+                    ospfMigrationService.DeletePlan(job);
+                    ospfFailureOutcome = ospfGate.FailureOutcome ?? UpgradeOutcome.OspfPlanValidationFailed;
+                    ospfFailureDetail = ospfGate.Detail;
+                    ospfStatus = OspfMigrationStatus.Failed;
+                }
             }
 
-            ospfPlan = ospfGate.Plan;
-            // Persist only when the v7 stage may run; always delete on every terminal path
-            // (including cancellation) via finally when a plan may exist on disk.
-            deleteOspfPlanInFinally = willEnterV7Stage;
+            if (ospfFailureOutcome is not null)
+            {
+                logger.LogWarning(
+                    "OSPF will not be migrated (Outcome={Outcome}); the RouterOS 7 upgrade still proceeds",
+                    ospfFailureOutcome);
+            }
 
             if (!classification.ShouldUpgradeToV7)
             {
@@ -311,6 +351,7 @@ internal sealed class RouterOsV6UpgradeExecutor(
                     PostUpgradeArchitecture = workingDevice.ArchitectureName,
                     RebootInitiated = rebootInitiated,
                     CompletedStage = completedAfterV6,
+                    OspfMigration = ospfStatus,
                 };
             }
 
@@ -342,6 +383,7 @@ internal sealed class RouterOsV6UpgradeExecutor(
                     PostUpgradeArchitecture = workingDevice.ArchitectureName,
                     RebootInitiated = rebootInitiated,
                     CompletedStage = completedAfterV6,
+                    OspfMigration = ospfStatus,
                 };
             }
 
@@ -354,6 +396,20 @@ internal sealed class RouterOsV6UpgradeExecutor(
             }
 
             int cmpToV7 = workingVersion.CompareTo(v7Snapshot.Version);
+
+            // No RouterOS 7 package stage runs at or above the target, so an OSPF failure is terminal here.
+            if (cmpToV7 >= 0 && ospfFailureOutcome is UpgradeOutcome noUpgradeOspfFailure)
+            {
+                return OspfNotMigratedResult(
+                    noUpgradeOspfFailure,
+                    ospfFailureDetail,
+                    ospfStatus,
+                    workingDevice.Version,
+                    workingDevice.ArchitectureName,
+                    rebootInitiated,
+                    completedAfterV6);
+            }
+
             if (cmpToV7 == 0)
             {
                 // Already on ROS7 target: reconcile OSPF without package reboot, then RouterBOARD path.
@@ -415,6 +471,7 @@ internal sealed class RouterOsV6UpgradeExecutor(
                         PostUpgradeArchitecture = alreadyV7Device.ArchitectureName,
                         RebootInitiated = rebootInitiated,
                         CompletedStage = alreadyV7CompletedStage,
+                        OspfMigration = OspfMigrationStatus.Failed,
                     };
                 }
 
@@ -430,7 +487,7 @@ internal sealed class RouterOsV6UpgradeExecutor(
                 if (alreadyV7Summary.Failure is not null)
                 {
                     deleteOspfPlanInFinally = false;
-                    return alreadyV7Summary.Failure;
+                    return WithOspfMigration(alreadyV7Summary.Failure, OspfMigrationStatus.Migrated);
                 }
 
                 string alreadyV7CompletedBeforeRb = alreadyV7Summary.StageCompleted
@@ -466,10 +523,11 @@ internal sealed class RouterOsV6UpgradeExecutor(
                         PostUpgradeArchitecture = alreadyV7Rb.PostUpgradeArchitecture,
                         RebootInitiated = false,
                         CompletedStage = alreadyV7Rb.CompletedStage,
+                        OspfMigration = OspfMigrationStatus.Migrated,
                     };
                 }
 
-                return alreadyV7Rb;
+                return WithOspfMigration(alreadyV7Rb, OspfMigrationStatus.Migrated);
             }
 
             if (cmpToV7 > 0)
@@ -560,6 +618,7 @@ internal sealed class RouterOsV6UpgradeExecutor(
                         && !stage2.Execution.RebootInitiated,
                     CompletedStage = completedAfterV6,
                     Failure = stage2.Execution.Failure,
+                    OspfMigration = ospfStatus,
                 };
             }
 
@@ -568,6 +627,24 @@ internal sealed class RouterOsV6UpgradeExecutor(
             bool disposePostV7 = postV7 is not null;
             try
             {
+                // RouterOS 7 is verified; report the earlier OSPF failure without mutating OSPF or
+                // RouterBOARD firmware (same as an OSPF apply failure).
+                if (ospfFailureOutcome is UpgradeOutcome postV7OspfFailure)
+                {
+                    logger.LogWarning(
+                        "RouterOS 7 upgrade verified ({ObservedVersion}); OSPF migration was not applied (Outcome={Outcome})",
+                        stage2.Execution.PostUpgradeVersion,
+                        postV7OspfFailure);
+                    return OspfNotMigratedResult(
+                        postV7OspfFailure,
+                        $"RouterOS 7 upgrade to {v7Snapshot.VersionText} verified; OSPF migration was not applied: {ospfFailureDetail}",
+                        ospfStatus,
+                        stage2.Execution.PostUpgradeVersion,
+                        stage2.PostDeviceInfo?.ArchitectureName ?? workingDevice.ArchitectureName,
+                        rebootInitiated || stage2.Execution.RebootInitiated,
+                        UpgradeCompletedStages.RouterOs7);
+                }
+
                 if (postV7 is null)
                 {
                     MikrotikConnectionOptions reconnectOptions = new()
@@ -606,57 +683,65 @@ internal sealed class RouterOsV6UpgradeExecutor(
                         PostUpgradeArchitecture = postV7Device.ArchitectureName,
                         RebootInitiated = rebootInitiated || stage2.Execution.RebootInitiated,
                         CompletedStage = UpgradeCompletedStages.RouterOs7,
+                        OspfMigration = ospfStatus,
                     };
                 }
 
                 // Explicit gate: verified backup must not authorise OSPF after caller cancellation.
                 cancellationToken.ThrowIfCancellationRequested();
 
-                OspfApplyGateResult ospfApply = await ospfMigrationService
-                    .ApplyAndVerifyAsync(
-                        postV7,
-                        job,
-                        postV7Device.Identity ?? workingDevice.Identity ?? string.Empty,
-                        ospfPlan,
-                        cancellationToken)
-                    .ConfigureAwait(false);
-                if (!ospfApply.Succeeded)
+                string completedBeforeRb = UpgradeCompletedStages.RouterOs7;
+                if (ospfMigrationRequired)
                 {
-                    // Preserve the plan on OSPF apply/verify failure so retry and diagnosis retain
-                    // provenance evidence. Delete only after successful OSPF migration.
-                    deleteOspfPlanInFinally = false;
-                    logger.LogWarning(
-                        "OSPF migration failed; preserving migration plan on disk for retry/diagnosis. Outcome={Outcome}",
-                        ospfApply.FailureOutcome);
-                    return new UpgradeExecutionResult
+                    OspfApplyGateResult ospfApply = await ospfMigrationService
+                        .ApplyAndVerifyAsync(
+                            postV7,
+                            job,
+                            postV7Device.Identity ?? workingDevice.Identity ?? string.Empty,
+                            ospfPlan,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    if (!ospfApply.Succeeded)
                     {
-                        Outcome = ospfApply.FailureOutcome,
-                        Detail = ospfApply.Detail,
-                        PostUpgradeVersion = postV7Device.Version,
-                        PostUpgradeArchitecture = postV7Device.ArchitectureName,
-                        RebootInitiated = rebootInitiated || stage2.Execution.RebootInitiated,
-                        CompletedStage = UpgradeCompletedStages.RouterOs7,
-                    };
-                }
+                        // Preserve the plan on OSPF apply/verify failure so retry and diagnosis retain
+                        // provenance evidence. Delete only after successful OSPF migration.
+                        deleteOspfPlanInFinally = false;
+                        logger.LogWarning(
+                            "OSPF migration failed; preserving migration plan on disk for retry/diagnosis. Outcome={Outcome}",
+                            ospfApply.FailureOutcome);
+                        return new UpgradeExecutionResult
+                        {
+                            Outcome = ospfApply.FailureOutcome,
+                            Detail = ospfApply.Detail,
+                            PostUpgradeVersion = postV7Device.Version,
+                            PostUpgradeArchitecture = postV7Device.ArchitectureName,
+                            RebootInitiated = rebootInitiated || stage2.Execution.RebootInitiated,
+                            CompletedStage = UpgradeCompletedStages.RouterOs7,
+                            OspfMigration = OspfMigrationStatus.Failed,
+                        };
+                    }
 
-                OptionalSummaryStageGate summaryGate = await RunOptionalStaticSummaryRedistributionAsync(
-                        postV7,
-                        ospfApply.Plan ?? ospfPlan,
-                        postV7Device.Version,
-                        postV7Device.ArchitectureName,
-                        rebootInitiated || stage2.Execution.RebootInitiated,
-                        completedStageOnFailure: UpgradeCompletedStages.OspfMigration,
-                        cancellationToken)
-                    .ConfigureAwait(false);
-                if (summaryGate.Failure is not null)
-                {
-                    deleteOspfPlanInFinally = false;
-                    return summaryGate.Failure;
-                }
+                    ospfStatus = OspfMigrationStatus.Migrated;
 
-                string completedBeforeRb = summaryGate.StageCompleted
-                    ? UpgradeCompletedStages.OspfSummaryRedistribution
-                    : UpgradeCompletedStages.OspfMigration;
+                    OptionalSummaryStageGate summaryGate = await RunOptionalStaticSummaryRedistributionAsync(
+                            postV7,
+                            ospfApply.Plan ?? ospfPlan,
+                            postV7Device.Version,
+                            postV7Device.ArchitectureName,
+                            rebootInitiated || stage2.Execution.RebootInitiated,
+                            completedStageOnFailure: UpgradeCompletedStages.OspfMigration,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    if (summaryGate.Failure is not null)
+                    {
+                        deleteOspfPlanInFinally = false;
+                        return WithOspfMigration(summaryGate.Failure, ospfStatus);
+                    }
+
+                    completedBeforeRb = summaryGate.StageCompleted
+                        ? UpgradeCompletedStages.OspfSummaryRedistribution
+                        : UpgradeCompletedStages.OspfMigration;
+                }
 
                 ospfMigrationService.DeletePlan(job);
                 deleteOspfPlanInFinally = false;
@@ -677,7 +762,10 @@ internal sealed class RouterOsV6UpgradeExecutor(
                         cancellationToken)
                     .ConfigureAwait(false);
 
-                return rbResult;
+                return WithOspfMigration(
+                    rbResult,
+                    ospfStatus,
+                    ospfStatus == OspfMigrationStatus.NotRequired ? ospfPresence?.Detail : null);
             }
             finally
             {
@@ -731,6 +819,51 @@ internal sealed class RouterOsV6UpgradeExecutor(
             TransportRetryEligible = result.TransportRetryEligible,
             CompletedStage = completedStage ?? result.CompletedStage,
             Failure = result.Failure,
+            OspfMigration = result.OspfMigration,
+        };
+
+    /// <summary>
+    /// Copies an execution result with the OSPF migration status set and an optional note appended to the detail.
+    /// </summary>
+    private static UpgradeExecutionResult WithOspfMigration(
+        UpgradeExecutionResult result,
+        OspfMigrationStatus ospfMigration,
+        string? detailNote = null) =>
+        new()
+        {
+            Outcome = result.Outcome,
+            Detail = string.IsNullOrWhiteSpace(detailNote)
+                ? result.Detail
+                : string.IsNullOrWhiteSpace(result.Detail) ? detailNote : $"{result.Detail} {detailNote}",
+            PostUpgradeVersion = result.PostUpgradeVersion,
+            PostUpgradeArchitecture = result.PostUpgradeArchitecture,
+            RebootInitiated = result.RebootInitiated,
+            TransportRetryEligible = result.TransportRetryEligible,
+            CompletedStage = result.CompletedStage,
+            Failure = result.Failure,
+            OspfMigration = ospfMigration,
+        };
+
+    /// <summary>
+    /// Terminal result for an OSPF detection, capture, or plan-validation failure that left OSPF unmigrated.
+    /// </summary>
+    private static UpgradeExecutionResult OspfNotMigratedResult(
+        UpgradeOutcome outcome,
+        string? detail,
+        OspfMigrationStatus ospfMigration,
+        string? postUpgradeVersion,
+        string? postUpgradeArchitecture,
+        bool rebootInitiated,
+        string completedStage) =>
+        new()
+        {
+            Outcome = outcome,
+            Detail = detail,
+            PostUpgradeVersion = postUpgradeVersion,
+            PostUpgradeArchitecture = postUpgradeArchitecture,
+            RebootInitiated = rebootInitiated,
+            CompletedStage = completedStage,
+            OspfMigration = ospfMigration,
         };
 
     /// <summary>

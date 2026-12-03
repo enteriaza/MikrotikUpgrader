@@ -23,6 +23,14 @@ namespace MikrotikWorker.Upgrade.Ospf;
 internal interface IOspfMigrationService
 {
     /// <summary>
+    /// OSPF-presence gate: reads the RouterOS v6 route table and reports whether it holds routes
+    /// received via OSPF. Read/parse failures are reported as <see cref="OspfPresenceStatus.DetectionFailed"/>.
+    /// </summary>
+    Task<OspfPresenceResult> DetectOspfPresenceAsync(
+        ITikConnection connection,
+        CancellationToken cancellationToken);
+
+    /// <summary>
     /// Captures live OSPF state, builds and validates a migration plan, and optionally persists it
     /// when the RouterOS 7 stage may run (<paramref name="persistPlan"/>).
     /// </summary>
@@ -64,6 +72,30 @@ internal sealed class OspfMigrationService(
     OspfV7MigrationVerifier verifier,
     ILogger<OspfMigrationService> logger) : IOspfMigrationService
 {
+    /// <inheritdoc />
+    public async Task<OspfPresenceResult> DetectOspfPresenceAsync(
+        ITikConnection connection,
+        CancellationToken cancellationToken)
+    {
+        OspfPresenceResult presence = await OspfRoutePresenceDetector
+            .DetectAsync(connection, cancellationToken)
+            .ConfigureAwait(false);
+
+        using (DeviceLogging.BeginServiceSummary())
+        {
+            if (presence.Status == OspfPresenceStatus.DetectionFailed)
+            {
+                logger.LogError("OSPF presence gate: {Detail}", presence.Detail);
+            }
+            else
+            {
+                logger.LogInformation("OSPF presence gate: {Detail}", presence.Detail);
+            }
+        }
+
+        return presence;
+    }
+
     /// <inheritdoc />
     public async Task<OspfGateResult> CaptureAndValidateAsync(
         ITikConnection connection,

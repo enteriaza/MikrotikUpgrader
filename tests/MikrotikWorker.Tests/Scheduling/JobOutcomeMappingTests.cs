@@ -47,6 +47,7 @@ public sealed class JobOutcomeMappingTests
     [InlineData(UpgradeOutcome.OspfMigrationApplyFailed, ScheduledJobTerminalState.Failed, false)]
     [InlineData(UpgradeOutcome.OspfMigrationVerificationFailed, ScheduledJobTerminalState.Failed, false)]
     [InlineData(UpgradeOutcome.OspfStaticSummaryRedistributionFailed, ScheduledJobTerminalState.Failed, false)]
+    [InlineData(UpgradeOutcome.OspfDetectionFailed, ScheduledJobTerminalState.Failed, false)]
     public void MapUpgradeOutcome_IsTruthful(
         UpgradeOutcome outcome,
         ScheduledJobTerminalState expectedTerminal,

@@ -48,6 +48,7 @@ public sealed class EnumNumericCompatibilityTests
         Assert.Equal(24, (int)UpgradeOutcome.OspfMigrationVerificationFailed);
         Assert.Equal(25, (int)UpgradeOutcome.OspfStaticSummaryRedistributionFailed);
         Assert.Equal(26, (int)UpgradeOutcome.TransientTransportFailure);
+        Assert.Equal(27, (int)UpgradeOutcome.OspfDetectionFailed);
 
         Assert.DoesNotContain(9, DefinedValues<UpgradeOutcome>());
         Assert.DoesNotContain(13, DefinedValues<UpgradeOutcome>());

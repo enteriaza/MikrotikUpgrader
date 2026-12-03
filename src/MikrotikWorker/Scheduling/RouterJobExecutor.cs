@@ -341,10 +341,11 @@ internal sealed class RouterJobExecutor(
                 using (DeviceLogging.BeginServiceSummary())
                 {
                     logger.LogInformation(
-                        "Final upgrade outcome: {UpgradeOutcome} (completedStage={CompletedStage}, version={PostUpgradeVersion}, detail={UpgradeDetail}, enabled={FirmwareUpgradeEnabled})",
+                        "Final upgrade outcome: {UpgradeOutcome} (completedStage={CompletedStage}, version={PostUpgradeVersion}, ospfMigration={OspfMigration}, detail={UpgradeDetail}, enabled={FirmwareUpgradeEnabled})",
                         upgradeResult.Outcome,
                         upgradeResult.CompletedStage,
                         upgradeResult.PostUpgradeVersion,
+                        upgradeResult.OspfMigration,
                         upgradeResult.Detail,
                         upgradeOptions.Value.Enabled);
                 }

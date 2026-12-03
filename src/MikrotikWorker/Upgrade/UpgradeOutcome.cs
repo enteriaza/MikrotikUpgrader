@@ -89,7 +89,10 @@ public enum UpgradeOutcome
     /// <summary>OSPF configuration could not be captured from the router.</summary>
     OspfCaptureFailed = 21,
 
-    /// <summary>OSPF migration plan failed fleet-policy validation before v7 mutation.</summary>
+    /// <summary>
+    /// OSPF migration plan failed fleet-policy validation; OSPF was not migrated. The RouterOS 7
+    /// package stage is still attempted — check <see cref="UpgradeExecutionResult.CompletedStage"/>.
+    /// </summary>
     OspfPlanValidationFailed = 22,
 
     /// <summary>OSPF v7 reconciliation/apply failed.</summary>
@@ -109,6 +112,33 @@ public enum UpgradeOutcome
     /// Eligible for scheduler-level Connection retry (same delay/attempt limits as connect failures).
     /// </summary>
     TransientTransportFailure = 26,
+
+    /// <summary>
+    /// The RouterOS v6 route table could not be read or interpreted, so OSPF presence is unknown and
+    /// OSPF was not migrated. The RouterOS 7 package stage is still attempted.
+    /// </summary>
+    OspfDetectionFailed = 27,
+}
+
+/// <summary>
+/// OSPF migration result reported alongside <see cref="UpgradeExecutionResult.Outcome"/>.
+/// </summary>
+public enum OspfMigrationStatus
+{
+    /// <summary>The workflow did not reach an OSPF decision.</summary>
+    NotEvaluated = 0,
+
+    /// <summary>The v6 route table held no OSPF-learned routes; migration was skipped as not required.</summary>
+    NotRequired = 1,
+
+    /// <summary>OSPF migration was applied and verified.</summary>
+    Migrated = 2,
+
+    /// <summary>OSPF migration was required but capture, plan validation, apply, or verification failed.</summary>
+    Failed = 3,
+
+    /// <summary>OSPF presence could not be determined from the route table; migration was not attempted.</summary>
+    DetectionFailed = 4,
 }
 
 /// <summary>
@@ -180,6 +210,9 @@ public sealed class UpgradeExecutionResult
     /// Use <see cref="UpgradeCompletedStages"/> values; never claim a stage that failed or was skipped.
     /// </summary>
     public string? CompletedStage { get; init; }
+
+    /// <summary>OSPF migration result for this attempt, independent of the RouterOS package outcome.</summary>
+    public OspfMigrationStatus OspfMigration { get; init; }
 
     /// <summary>
     /// Underlying failure when <see cref="Outcome"/> is a failure; used for transport classification.

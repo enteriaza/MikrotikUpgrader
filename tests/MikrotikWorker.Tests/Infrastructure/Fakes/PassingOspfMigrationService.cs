@@ -19,6 +19,15 @@ namespace MikrotikWorker.Tests.Infrastructure.Fakes;
 /// <remarks>OSPF migration service stub that always succeeds.</remarks>
 internal sealed class PassingOspfMigrationService : IOspfMigrationService
 {
+    /// <summary>Reports OSPF-learned routes present (migration required) without touching the router.</summary>
+    /// <param name="connection">Router connection (unused).</param>
+    /// <param name="cancellationToken">Token (unused).</param>
+    /// <returns>A completed task containing <see cref="OspfPresenceStatus.OspfRoutesPresent"/>.</returns>
+    public Task<OspfPresenceResult> DetectOspfPresenceAsync(
+        ITikConnection connection,
+        CancellationToken cancellationToken) =>
+        Task.FromResult(OspfPresenceResult.Present(routeCount: 1, ospfRouteCount: 1));
+
     /// <summary>Returns a successful gate result carrying a minimal valid plan; does not touch the router.</summary>
     /// <param name="connection">Router connection (unused).</param>
     /// <param name="job">Job whose import and job ids are copied into the plan.</param>
