@@ -26,10 +26,9 @@ namespace MikrotikWorker.Tests.Upgrade.Ospf;
 public sealed class OspfMigrationExecutorGateTests
 {
     /// <summary>
-    /// Scenario: OSPF routes are present and the OSPF migration service fails plan validation on RouterOS 6.49.23.
-    /// Expected: the RouterOS 7 package stage is still entered (here it stops at package resolution because the
-    /// test catalogue is empty), the result is not UpgradeSucceeded, and the OSPF migration is reported as failed.
-    /// Invariant: an OSPF validation failure never suppresses the RouterOS 7 attempt and is never reported as success.
+    /// Scenario: the OSPF migration service fails plan validation before the v6 upgrade starts.
+    /// Expected: the outcome is OspfPlanValidationFailed (not UpgradeSucceeded) and neither package fetch nor reboot happens.
+    /// Invariant: an OSPF validation failure must block the firmware upgrade and never be reported as success.
     /// </summary>
     [Fact]
     public async Task OspfValidationFailure_IsNotReportedAsSuccessfulUpgrade()
@@ -47,9 +46,9 @@ public sealed class OspfMigrationExecutorGateTests
             static () => true,
             CancellationToken.None);
 
-        Assert.Equal(UpgradeOutcome.PackageResolutionFailed, result.Outcome);
+        Assert.Equal(UpgradeOutcome.OspfPlanValidationFailed, result.Outcome);
         Assert.NotEqual(UpgradeOutcome.UpgradeSucceeded, result.Outcome);
-        Assert.Equal(OspfMigrationStatus.Failed, result.OspfMigration);
+        Assert.False(ops.FetchCalled);
         Assert.False(ops.RebootCalled);
     }
 
@@ -84,14 +83,13 @@ public sealed class OspfMigrationExecutorGateTests
 
     /// <summary>
     /// Scenario: ACE and BR identities (e.g. ACE01.POP001.001.core, BR12.POP123.456.edge) on RouterOS 6.49.23 whose OSPF plan validation fails.
-    /// Expected: the RouterOS 7 package stage is still entered (stopping at package resolution with the empty test
-    /// catalogue), the result is not UpgradeSucceeded, and the OSPF migration is reported as failed.
-    /// Invariant: ACE and BR routers get the same never-suppress-v7 behaviour as access routers.
+    /// Expected: the outcome is OspfPlanValidationFailed, not UpgradeSucceeded, and no fetch or reboot occurs.
+    /// Invariant: the OSPF validation gate applies to ACE and BR routers exactly as it does to access routers.
     /// </summary>
     [Theory]
     [InlineData("ACE01.POP001.001.core")]
     [InlineData("BR12.POP123.456.edge")]
-    public async Task AceOrBr_OspfValidationFailure_StillAttemptsV7(string identity)
+    public async Task AceOrBr_OspfValidationFailure_BlocksV7(string identity)
     {
         TrackingOps ops = new() { Identity = identity };
         RouterOsV6UpgradeExecutor executor = CreateExecutor(
@@ -108,9 +106,9 @@ public sealed class OspfMigrationExecutorGateTests
             static () => true,
             CancellationToken.None);
 
-        Assert.Equal(UpgradeOutcome.PackageResolutionFailed, result.Outcome);
+        Assert.Equal(UpgradeOutcome.OspfPlanValidationFailed, result.Outcome);
         Assert.NotEqual(UpgradeOutcome.UpgradeSucceeded, result.Outcome);
-        Assert.Equal(OspfMigrationStatus.Failed, result.OspfMigration);
+        Assert.False(ops.FetchCalled);
         Assert.False(ops.RebootCalled);
     }
 
@@ -292,11 +290,12 @@ public sealed class OspfMigrationExecutorGateTests
     private sealed class FailingOspfMigrationService(bool validation = false, bool apply = false)
         : IOspfMigrationService
     {
-        /// <summary>Reports OSPF-learned routes present so OSPF migration is required.</summary>
+        /// <summary>Reports OSPF in use so OSPF migration is required.</summary>
         public Task<OspfPresenceResult> DetectOspfPresenceAsync(
             ITikConnection connection,
+            bool routerOsV7,
             CancellationToken cancellationToken) =>
-            Task.FromResult(OspfPresenceResult.Present(routeCount: 1, ospfRouteCount: 1));
+            Task.FromResult(OspfPresenceResult.InUse(neighbours: 1, activeNeighbours: 1, lsas: 0, foreignLsas: 0));
 
         /// <summary>
         /// Fails validation with a synthetic error when configured to; otherwise returns a valid minimal plan.
@@ -372,11 +371,12 @@ public sealed class OspfMigrationExecutorGateTests
         /// </summary>
         public bool DeleteCalled { get; private set; }
 
-        /// <summary>Reports OSPF-learned routes present so OSPF migration is required.</summary>
+        /// <summary>Reports OSPF in use so OSPF migration is required.</summary>
         public Task<OspfPresenceResult> DetectOspfPresenceAsync(
             ITikConnection connection,
+            bool routerOsV7,
             CancellationToken cancellationToken) =>
-            Task.FromResult(OspfPresenceResult.Present(routeCount: 1, ospfRouteCount: 1));
+            Task.FromResult(OspfPresenceResult.InUse(neighbours: 1, activeNeighbours: 1, lsas: 0, foreignLsas: 0));
 
         /// <summary>
         /// Records the call and returns a valid minimal plan.

@@ -31,6 +31,57 @@ internal sealed class ImportedCsvResultWriter(
     /// </summary>
     private readonly SemaphoreSlim _gate = new(1, 1);
 
+    /// <summary>
+    /// Backoff between attempts to replace the CSV while another process (Excel, antivirus, sync client) briefly
+    /// holds it; one more attempt than delays is made.
+    /// </summary>
+    internal static readonly TimeSpan[] ReplaceRetryDelays =
+    [
+        TimeSpan.FromMilliseconds(250),
+        TimeSpan.FromMilliseconds(500),
+        TimeSpan.FromSeconds(1),
+        TimeSpan.FromSeconds(2),
+        TimeSpan.FromSeconds(4),
+    ];
+
+    /// <summary>
+    /// Runs <paramref name="replace"/>, retrying transient <see cref="IOException"/> and
+    /// <see cref="UnauthorizedAccessException"/> failures after each of <paramref name="delays"/>;
+    /// the final failure is rethrown.
+    /// </summary>
+    internal static async Task ReplaceWithRetryAsync(
+        string tempPath,
+        string csvPath,
+        Action<string, string> replace,
+        IReadOnlyList<TimeSpan> delays,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                replace(tempPath, csvPath);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < delays.Count)
+            {
+                using (DeviceLogging.BeginServiceOnly())
+                {
+                    logger.LogWarning(
+                        "Imported CSV is locked; retrying replace in {DelayMs} ms (attempt {Attempt}/{MaxAttempts}). Path={Path}, Error={Error}",
+                        (int)delays[attempt].TotalMilliseconds,
+                        attempt + 1,
+                        delays.Count + 1,
+                        csvPath,
+                        ex.Message);
+                }
+
+                await Task.Delay(delays[attempt], cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
     /// <inheritdoc />
     public async Task RecordUpgradeStartedAsync(
         MikrotikScheduledJob job,
@@ -154,13 +205,21 @@ internal sealed class ImportedCsvResultWriter(
         if (result is not null)
         {
             row.Set(ImportedCsvResultColumns.Result, result);
+            row.Set(ImportedCsvResultColumns.OspfMigration, ImportedCsvResultColumns.FormatOspfMigration(job));
         }
 
         string tempPath = csvPath + ".results.tmp";
         try
         {
             await WriteDocumentAsync(tempPath, document, cancellationToken).ConfigureAwait(false);
-            File.Move(tempPath, csvPath, overwrite: true);
+            await ReplaceWithRetryAsync(
+                    tempPath,
+                    csvPath,
+                    static (source, destination) => File.Move(source, destination, overwrite: true),
+                    ReplaceRetryDelays,
+                    logger,
+                    cancellationToken)
+                .ConfigureAwait(false);
         }
         catch
         {

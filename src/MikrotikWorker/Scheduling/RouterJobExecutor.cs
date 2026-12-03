@@ -338,14 +338,18 @@ internal sealed class RouterJobExecutor(
                         cancellationToken)
                     .ConfigureAwait(false);
 
+                job.OspfMigration = upgradeResult.OspfMigration;
+                job.OspfFailureCodes = upgradeResult.OspfFailureCodes;
+
                 using (DeviceLogging.BeginServiceSummary())
                 {
                     logger.LogInformation(
-                        "Final upgrade outcome: {UpgradeOutcome} (completedStage={CompletedStage}, version={PostUpgradeVersion}, ospfMigration={OspfMigration}, detail={UpgradeDetail}, enabled={FirmwareUpgradeEnabled})",
+                        "Final upgrade outcome: {UpgradeOutcome} (completedStage={CompletedStage}, version={PostUpgradeVersion}, ospfMigration={OspfMigration}, ospfFailureCodes={OspfFailureCodes}, detail={UpgradeDetail}, enabled={FirmwareUpgradeEnabled})",
                         upgradeResult.Outcome,
                         upgradeResult.CompletedStage,
                         upgradeResult.PostUpgradeVersion,
                         upgradeResult.OspfMigration,
+                        string.Join(",", upgradeResult.OspfFailureCodes),
                         upgradeResult.Detail,
                         upgradeOptions.Value.Enabled);
                 }
@@ -434,10 +438,10 @@ internal sealed class RouterJobExecutor(
                     workItem.EntryToken,
                     terminal,
                     stopwatch.Elapsed,
-                    success
-                        ? null
-                        : upgradeResult.Failure
-                          ?? new InvalidOperationException(upgradeResult.Detail ?? upgradeResult.Outcome.ToString()));
+                    success ? null : TagWithUpgradeOutcome(
+                        upgradeResult.Failure
+                        ?? new InvalidOperationException(upgradeResult.Detail ?? upgradeResult.Outcome.ToString()),
+                        upgradeResult.Outcome));
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -590,7 +594,17 @@ internal sealed class RouterJobExecutor(
             workItem.EntryToken,
             ScheduledJobTerminalState.Failed,
             stopwatch.Elapsed,
-            error);
+            TagWithUpgradeOutcome(error, upgradeResult.Outcome));
+    }
+
+    /// <summary><see cref="Exception.Data"/> key carrying the <see cref="UpgradeOutcome"/> for terminal logging.</summary>
+    internal const string UpgradeOutcomeDataKey = "MikrotikWorker.UpgradeOutcome";
+
+    /// <summary>Records <paramref name="outcome"/> on <paramref name="error"/> so terminal logging can report it.</summary>
+    private static Exception TagWithUpgradeOutcome(Exception error, UpgradeOutcome outcome)
+    {
+        error.Data[UpgradeOutcomeDataKey] = outcome;
+        return error;
     }
 
     /// <summary>

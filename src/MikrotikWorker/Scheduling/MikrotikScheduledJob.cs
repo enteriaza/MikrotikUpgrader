@@ -72,6 +72,12 @@ public sealed class MikrotikScheduledJob
     /// </summary>
     public DateTimeOffset? NextRetryUtc { get; set; }
 
+    /// <summary>OSPF migration status from the last upgrade attempt; null when no attempt reached the upgrade workflow.</summary>
+    public OspfMigrationStatus? OspfMigration { get; set; }
+
+    /// <summary>Stable OSPF failure codes from the last upgrade attempt (empty when none).</summary>
+    public IReadOnlyList<string> OspfFailureCodes { get; set; } = [];
+
     /// <summary>
     /// Effective earliest dispatch time for the priority queue (max of schedule start and retry delay).
     /// </summary>

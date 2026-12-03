@@ -21,6 +21,19 @@ namespace MikrotikWorker.Tests.Scheduling;
 public sealed class InMemoryJobSchedulerTests
 {
     /// <summary>
+    /// Terminal-log reasons are flattened to one line and capped at 300 characters with an ellipsis.
+    /// </summary>
+    [Fact]
+    public void TruncateReason_FlattensAndCaps()
+    {
+        Assert.Equal("a b", InMemoryJobScheduler.TruncateReason("a\r\nb"));
+
+        string capped = InMemoryJobScheduler.TruncateReason(new string('x', 400));
+        Assert.Equal(301, capped.Length);
+        Assert.EndsWith("…", capped, StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// Job whose window already contains now; Accepted path set.
     /// Expects pending drains to 0 and the import archives to Completed.
     /// </summary>

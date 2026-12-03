@@ -90,8 +90,8 @@ public enum UpgradeOutcome
     OspfCaptureFailed = 21,
 
     /// <summary>
-    /// OSPF migration plan failed fleet-policy validation; OSPF was not migrated. The RouterOS 7
-    /// package stage is still attempted — check <see cref="UpgradeExecutionResult.CompletedStage"/>.
+    /// OSPF is in use but the migration plan failed fleet-policy validation; the RouterOS 7 stage
+    /// is not attempted.
     /// </summary>
     OspfPlanValidationFailed = 22,
 
@@ -114,8 +114,8 @@ public enum UpgradeOutcome
     TransientTransportFailure = 26,
 
     /// <summary>
-    /// The RouterOS v6 route table could not be read or interpreted, so OSPF presence is unknown and
-    /// OSPF was not migrated. The RouterOS 7 package stage is still attempted.
+    /// OSPF neighbour/LSA state could not be read or interpreted, so whether OSPF is in use is unknown;
+    /// the RouterOS 7 stage is not attempted.
     /// </summary>
     OspfDetectionFailed = 27,
 }
@@ -128,7 +128,7 @@ public enum OspfMigrationStatus
     /// <summary>The workflow did not reach an OSPF decision.</summary>
     NotEvaluated = 0,
 
-    /// <summary>The v6 route table held no OSPF-learned routes; migration was skipped as not required.</summary>
+    /// <summary>OSPF was not in use (no active neighbours or foreign LSAs); migration was skipped as not required.</summary>
     NotRequired = 1,
 
     /// <summary>OSPF migration was applied and verified.</summary>
@@ -137,7 +137,7 @@ public enum OspfMigrationStatus
     /// <summary>OSPF migration was required but capture, plan validation, apply, or verification failed.</summary>
     Failed = 3,
 
-    /// <summary>OSPF presence could not be determined from the route table; migration was not attempted.</summary>
+    /// <summary>Whether OSPF is in use could not be determined; migration was not attempted.</summary>
     DetectionFailed = 4,
 }
 
@@ -213,6 +213,9 @@ public sealed class UpgradeExecutionResult
 
     /// <summary>OSPF migration result for this attempt, independent of the RouterOS package outcome.</summary>
     public OspfMigrationStatus OspfMigration { get; init; }
+
+    /// <summary>Stable OSPF failure codes (for example NoLoopback, NoBackbone) when OSPF blocked or failed.</summary>
+    public IReadOnlyList<string> OspfFailureCodes { get; init; } = [];
 
     /// <summary>
     /// Underlying failure when <see cref="Outcome"/> is a failure; used for transport classification.

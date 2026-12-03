@@ -23,11 +23,13 @@ namespace MikrotikWorker.Upgrade.Ospf;
 internal interface IOspfMigrationService
 {
     /// <summary>
-    /// OSPF-presence gate: reads the RouterOS v6 route table and reports whether it holds routes
-    /// received via OSPF. Read/parse failures are reported as <see cref="OspfPresenceStatus.DetectionFailed"/>.
+    /// OSPF-in-use gate: OSPF is in use when there is an active OSPF neighbour or an LSA originated by
+    /// another router. Read/parse failures are reported as <see cref="OspfPresenceStatus.DetectionFailed"/>.
+    /// When OSPF is not in use, enabled OSPF configuration is counted and reported as unused.
     /// </summary>
     Task<OspfPresenceResult> DetectOspfPresenceAsync(
         ITikConnection connection,
+        bool routerOsV7,
         CancellationToken cancellationToken);
 
     /// <summary>
@@ -75,21 +77,42 @@ internal sealed class OspfMigrationService(
     /// <inheritdoc />
     public async Task<OspfPresenceResult> DetectOspfPresenceAsync(
         ITikConnection connection,
+        bool routerOsV7,
         CancellationToken cancellationToken)
     {
-        OspfPresenceResult presence = await OspfRoutePresenceDetector
-            .DetectAsync(connection, cancellationToken)
+        OspfPresenceResult presence = await OspfActivityDetector
+            .DetectAsync(connection, routerOsV7, cancellationToken)
             .ConfigureAwait(false);
+
+        if (presence.Status == OspfPresenceStatus.OspfNotInUse)
+        {
+            int? configured = await OspfActivityDetector
+                .CountConfiguredOspfEntriesAsync(connection, routerOsV7, cancellationToken)
+                .ConfigureAwait(false);
+            if (configured is int count)
+            {
+                presence = presence.WithUnusedConfiguration(count);
+            }
+            else
+            {
+                logger.LogDebug(
+                    "OSPF configuration cross-check could not be read; the gate decision is unaffected");
+            }
+        }
 
         using (DeviceLogging.BeginServiceSummary())
         {
             if (presence.Status == OspfPresenceStatus.DetectionFailed)
             {
-                logger.LogError("OSPF presence gate: {Detail}", presence.Detail);
+                logger.LogError("OSPF usage gate: {Detail}", presence.Detail);
+            }
+            else if (presence.ConfiguredOspfEntryCount is > 0)
+            {
+                logger.LogWarning("OSPF usage gate: {Detail}", presence.Detail);
             }
             else
             {
-                logger.LogInformation("OSPF presence gate: {Detail}", presence.Detail);
+                logger.LogInformation("OSPF usage gate: {Detail}", presence.Detail);
             }
         }
 
@@ -343,6 +366,9 @@ internal sealed class OspfGateResult
     /// <summary>Validated or partially built plan (present on validation failure for diagnostics).</summary>
     public OspfMigrationPlan? Plan { get; private init; }
 
+    /// <summary>Stable failure codes (see <see cref="OspfValidationFailureCodes"/>); empty on success.</summary>
+    public IReadOnlyList<string> FailureCodes { get; private init; } = [];
+
     /// <summary>Successful capture and validation.</summary>
     public static OspfGateResult Ok(OspfMigrationPlan plan) => new()
     {
@@ -356,6 +382,7 @@ internal sealed class OspfGateResult
         Succeeded = false,
         FailureOutcome = UpgradeOutcome.OspfCaptureFailed,
         Detail = detail,
+        FailureCodes = ["CaptureFailed"],
     };
 
     /// <summary>Plan was built but failed fleet-policy validation.</summary>
@@ -365,6 +392,8 @@ internal sealed class OspfGateResult
         FailureOutcome = UpgradeOutcome.OspfPlanValidationFailed,
         Detail = detail,
         Plan = plan,
+        FailureCodes = OspfValidationFailureCodes.Classify(
+            plan.ValidationErrors.Count > 0 ? plan.ValidationErrors : [detail]),
     };
 }
 

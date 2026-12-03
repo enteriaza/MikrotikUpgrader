@@ -324,6 +324,33 @@ Input CSV columns (case-insensitive, order-independent):
 
 Defaults: `MaxConcurrentConnections=5`; per-router timeout falls back to `Mikrotik:ConnectionTimeout`. RouterOS commands used: `/system/identity/print`, `/system/resource/print`, `/system/package/print`, and optionally `/system/routerboard/print`. Timestamped CSV/JSON reports are written locally (not served by Kestrel). The live audit uses a dedicated minimal host (no upgrade scheduler, backup, fetch, or reboot services). Fleet completion is based on whether every valid router reached a natural terminal result — a `TotalAuditTimeout` that fires after successful completion cannot retroactively mark the run cancelled. The live audit never upgrades anything regardless of `FirmwareUpgrade:Enabled`.
 
+#### Live read-only OSPF fleet pre-flight
+
+Reports, per router, what the upgrade's OSPF gate would decide, without changing anything. It uses the same dual gate, credentials, input CSV and concurrency settings as the package audit:
+
+1. CLI: `--audit-ospf-preflight-live`
+2. Config: `LivePackageCompatibilityAudit:Enabled=true`
+
+```powershell
+dotnet run --project src/MikrotikWorker -- `
+  --audit-ospf-preflight-live `
+  --csv path\to\scheduled-jobs.csv `
+  --output Reports/OspfPreflight
+```
+
+Use `--csv` to check a ScheduledJobs CSV before you drop it into the `ScheduledJobs` Incoming folder. Only `routerip` and `routername` are read. `datestart`/`datestop` are ignored, so an expired or future window makes no difference, and so are any result columns. The file is opened read-only and is never moved or modified. A plain router list (`routerip`, optional `routername`) can be given with `--input` instead; pass one or the other, not both.
+
+Per router it reads identity and version, then runs the OSPF usage check. OSPF counts as in use when there are active neighbours (any state other than Down) or LSAs originated by another router. When OSPF is in use, the pre-flight also captures the OSPF configuration and builds the migration plan in memory; nothing is persisted or applied. Every command goes through a guard that refuses anything other than a plain `/print` and refuses the `file`, `follow`, `follow-only` and `interval` parameters.
+
+`ospf-preflight-<timestamp>.csv` has one row per input row. The `Disposition` column holds one of the following values:
+
+- `UpgradeWithoutMigration`: OSPF is not in use. The `Warnings` column shows `UnusedOspfConfig` when enabled OSPF entries exist anyway.
+- `UpgradeWithMigration`: OSPF is in use and the plan validates.
+- `BlockedPlanInvalid`, `BlockedCaptureFailed` or `BlockedDetectionFailed`: RouterOS 7 would not be attempted. Planner failure codes are in `FailureCodes`.
+- `Unreachable`, `SkippedInput` or `Cancelled`.
+
+`ospf-preflight-<timestamp>-summary.csv` counts routers per disposition, failure code and warning.
+
 ### Automated two-stage upgrade
 
 `FirmwareUpgrade:Enabled` is `true` by default (administrative kill-switch: `false` makes every job end `Failed` with an "administratively disabled" log entry). Set `AdvertisedBaseUrl` to an HTTP URL **reachable from routers** (not localhost), ending in `/firmware_files`. Place matching architecture packages for **6.49.23** and for the version-file RouterOS 7 target under `FirmwareFiles`.

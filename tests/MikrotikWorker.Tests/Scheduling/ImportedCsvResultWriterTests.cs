@@ -17,6 +17,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using MikrotikWorker.Configuration;
 using MikrotikWorker.Scheduling;
+using MikrotikWorker.Upgrade;
 
 namespace MikrotikWorker.Tests.Scheduling;
 
@@ -25,6 +26,83 @@ namespace MikrotikWorker.Tests.Scheduling;
 /// </summary>
 public sealed class ImportedCsvResultWriterTests
 {
+    /// <summary>
+    /// The CSV replace fails twice with transient lock errors (IOException, UnauthorizedAccessException), then succeeds.
+    /// Expects three attempts and no exception.
+    /// </summary>
+    [Fact]
+    public async Task ReplaceWithRetry_TransientLock_RetriesThenSucceeds()
+    {
+        int attempts = 0;
+        Exception[] failures = [new IOException("in use"), new UnauthorizedAccessException("denied")];
+
+        await ImportedCsvResultWriter.ReplaceWithRetryAsync(
+            "a.tmp",
+            "a.csv",
+            (_, _) =>
+            {
+                if (attempts < failures.Length)
+                {
+                    throw failures[attempts++];
+                }
+
+                attempts++;
+            },
+            [TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero],
+            NullLogger.Instance,
+            CancellationToken.None);
+
+        Assert.Equal(3, attempts);
+    }
+
+    /// <summary>
+    /// The CSV replace keeps failing with a lock error.
+    /// Expects one attempt per delay plus one, and the final IOException rethrown.
+    /// </summary>
+    [Fact]
+    public async Task ReplaceWithRetry_PersistentLock_RethrowsAfterAllAttempts()
+    {
+        int attempts = 0;
+
+        await Assert.ThrowsAsync<IOException>(() => ImportedCsvResultWriter.ReplaceWithRetryAsync(
+            "a.tmp",
+            "a.csv",
+            (_, _) =>
+            {
+                attempts++;
+                throw new IOException("in use");
+            },
+            [TimeSpan.Zero, TimeSpan.Zero],
+            NullLogger.Instance,
+            CancellationToken.None));
+
+        Assert.Equal(3, attempts);
+    }
+
+    /// <summary>
+    /// The CSV replace fails with a non-transient error.
+    /// Expects a single attempt and the error rethrown immediately.
+    /// </summary>
+    [Fact]
+    public async Task ReplaceWithRetry_NonTransientError_DoesNotRetry()
+    {
+        int attempts = 0;
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => ImportedCsvResultWriter.ReplaceWithRetryAsync(
+            "a.tmp",
+            "a.csv",
+            (_, _) =>
+            {
+                attempts++;
+                throw new InvalidOperationException("bug");
+            },
+            [TimeSpan.Zero, TimeSpan.Zero],
+            NullLogger.Instance,
+            CancellationToken.None));
+
+        Assert.Equal(1, attempts);
+    }
+
     /// <summary>
     /// Record start, advance five minutes, record Succeeded.
     /// Expects ISO timestamps for start/completion, Result=Success, and identity columns unchanged.
@@ -73,6 +151,54 @@ public sealed class ImportedCsvResultWriterTests
         Assert.False(string.IsNullOrWhiteSpace(row.UpgradeStarted));
         Assert.False(string.IsNullOrWhiteSpace(row.UpgradeCompleted));
         Assert.StartsWith("Failed - Firmware upgrade", row.Result, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// OSPF plan validation failed with planner failure codes on the job.
+    /// Expects Result prefixed with the codes and the OspfMigration column set to Failed.
+    /// </summary>
+    [Fact]
+    public async Task OspfPlanFailure_WritesFailureCodesAndOspfMigrationColumn()
+    {
+        await using CsvHarness harness = await CsvHarness.CreateAsync();
+        MikrotikScheduledJob job = harness.CreateJob(rowNumber: 2);
+        job.OspfMigration = OspfMigrationStatus.Failed;
+        job.OspfFailureCodes = ["NoLoopback", "NoBackbone"];
+
+        await harness.Writer.RecordJobCompletedAsync(
+            job,
+            harness.Time.GetUtcNow(),
+            ScheduledJobTerminalState.Failed,
+            detail: "Loopback interface is missing; Backbone area (area-id 0.0.0.0) is missing.");
+
+        CsvRow row = harness.ReadRow(2);
+        Assert.StartsWith("Failed - OSPF [NoLoopback,NoBackbone] - Loopback interface is missing", row.Result, StringComparison.Ordinal);
+        Assert.Equal("Failed", row.Get(ImportedCsvResultColumns.OspfMigration));
+    }
+
+    /// <summary>
+    /// Successful upgrades with OSPF not in use, migrated, and never evaluated.
+    /// Expects OspfMigration NotRequired / Migrated / empty respectively, and Result Success.
+    /// </summary>
+    [Theory]
+    [InlineData(OspfMigrationStatus.NotRequired, "NotRequired")]
+    [InlineData(OspfMigrationStatus.Migrated, "Migrated")]
+    [InlineData(OspfMigrationStatus.NotEvaluated, "")]
+    public async Task Success_WritesOspfMigrationStatus(OspfMigrationStatus status, string expected)
+    {
+        await using CsvHarness harness = await CsvHarness.CreateAsync();
+        MikrotikScheduledJob job = harness.CreateJob(rowNumber: 2);
+        job.OspfMigration = status;
+
+        await harness.Writer.RecordJobCompletedAsync(
+            job,
+            harness.Time.GetUtcNow(),
+            ScheduledJobTerminalState.Succeeded,
+            detail: null);
+
+        CsvRow row = harness.ReadRow(2);
+        Assert.Equal("Success", row.Result);
+        Assert.Equal(expected, row.Get(ImportedCsvResultColumns.OspfMigration));
     }
 
     /// <summary>

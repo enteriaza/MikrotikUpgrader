@@ -1017,6 +1017,8 @@ internal sealed class InMemoryJobScheduler : IInMemoryJobScheduler, IRouterJobEx
         Exception? error)
     {
         MikrotikScheduledJob job = entry.Job;
+        object? upgradeOutcome = error?.Data[RouterJobExecutor.UpgradeOutcomeDataKey];
+        string? reason = error is null ? null : TruncateReason(error.Message);
         // Terminal outcomes and import completion (CSV archive) are service-lifecycle events.
         // Keep ServiceOnly active through OnJobTerminal so ambient DeviceLogScope cannot
         // divert ImportId-bearing archive messages into a device file.
@@ -1064,37 +1066,43 @@ internal sealed class InMemoryJobScheduler : IInMemoryJobScheduler, IRouterJobEx
                 case ScheduledJobTerminalState.Blocked:
                     _logger.LogWarning(
                         error,
-                        "Job terminal Blocked (device was not upgraded). ImportId={ImportId}, JobId={JobId}, RouterName={RouterName}, RouterIp={RouterIp}, ExecutionDuration={ExecutionDuration}, JobOutcome={JobOutcome}",
+                        "Job terminal Blocked (device was not upgraded). ImportId={ImportId}, JobId={JobId}, RouterName={RouterName}, RouterIp={RouterIp}, ExecutionDuration={ExecutionDuration}, JobOutcome={JobOutcome}, UpgradeOutcome={UpgradeOutcome}, Reason={Reason}",
                         job.ImportId,
                         job.JobId,
                         job.RouterName,
                         job.RouterIp,
                         executionDuration,
-                        nameof(ScheduledJobTerminalState.Blocked));
+                        nameof(ScheduledJobTerminalState.Blocked),
+                        upgradeOutcome,
+                        reason);
                     break;
 
                 case ScheduledJobTerminalState.Skipped:
                     _logger.LogWarning(
                         error,
-                        "Job terminal Skipped. ImportId={ImportId}, JobId={JobId}, RouterName={RouterName}, RouterIp={RouterIp}, ExecutionDuration={ExecutionDuration}, JobOutcome={JobOutcome}",
+                        "Job terminal Skipped. ImportId={ImportId}, JobId={JobId}, RouterName={RouterName}, RouterIp={RouterIp}, ExecutionDuration={ExecutionDuration}, JobOutcome={JobOutcome}, UpgradeOutcome={UpgradeOutcome}, Reason={Reason}",
                         job.ImportId,
                         job.JobId,
                         job.RouterName,
                         job.RouterIp,
                         executionDuration,
-                        nameof(ScheduledJobTerminalState.Skipped));
+                        nameof(ScheduledJobTerminalState.Skipped),
+                        upgradeOutcome,
+                        reason);
                     break;
 
                 case ScheduledJobTerminalState.Failed:
                     _logger.LogError(
                         error,
-                        "Job terminal Failed. ImportId={ImportId}, JobId={JobId}, RouterName={RouterName}, RouterIp={RouterIp}, ExecutionDuration={ExecutionDuration}, JobOutcome={JobOutcome}",
+                        "Job terminal Failed. ImportId={ImportId}, JobId={JobId}, RouterName={RouterName}, RouterIp={RouterIp}, ExecutionDuration={ExecutionDuration}, JobOutcome={JobOutcome}, UpgradeOutcome={UpgradeOutcome}, Reason={Reason}",
                         job.ImportId,
                         job.JobId,
                         job.RouterName,
                         job.RouterIp,
                         executionDuration,
-                        nameof(ScheduledJobTerminalState.Failed));
+                        nameof(ScheduledJobTerminalState.Failed),
+                        upgradeOutcome,
+                        reason);
                     break;
 
                 case ScheduledJobTerminalState.Cancelled:
@@ -1129,6 +1137,14 @@ internal sealed class InMemoryJobScheduler : IInMemoryJobScheduler, IRouterJobEx
     /// <summary>
     /// Synchronously persists CSV completion; failures are logged and do not change the in-memory outcome.
     /// </summary>
+    /// <summary>Single-line, length-capped failure reason for terminal log lines (the full exception is still logged).</summary>
+    internal static string TruncateReason(string message)
+    {
+        const int MaxLength = 300;
+        string singleLine = message.ReplaceLineEndings(" ");
+        return singleLine.Length <= MaxLength ? singleLine : string.Concat(singleLine.AsSpan(0, MaxLength), "…");
+    }
+
     private void PersistCsvCompletion(MikrotikScheduledJob job, ScheduledJobTerminalState state, Exception? error)
     {
         try

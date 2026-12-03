@@ -7,9 +7,10 @@ This document expands on the component boundaries of `MikrotikWorker`. The autho
 `Program.cs` dispatches specialized CLI modes first, then builds the production web host when none match:
 
 1. **Live package-compatibility audit** — `--audit-package-compatibility-live` **and** `LivePackageCompatibilityAudit:Enabled=true`. Read-only fleet inventory; no upgrade scheduler.
-2. **Fixture package-compatibility audit** — `--audit-package-compatibility`. Non-live catalogue/fixture reporting only.
-3. **OSPF-only lab recovery** — OSPF lab recovery runner flag (no firmware upgrade stages). Lab/gated; not the production CSV path.
-4. **Production worker host** (`MikrotikWorkerHost`) — default path: Kestrel firmware HTTP, Serilog, CSV watcher, in-memory scheduler, router execution workers, upgrade services.
+2. **Live OSPF pre-flight**: requires `--audit-ospf-preflight-live` **and** `LivePackageCompatibilityAudit:Enabled=true`. It runs the read-only OSPF usage gate and, when OSPF is in use, builds the migration plan in memory, through `ReadOnlyTikConnection`, which refuses anything except a print.
+3. **Fixture package-compatibility audit** — `--audit-package-compatibility`. Non-live catalogue/fixture reporting only.
+4. **OSPF-only lab recovery** — OSPF lab recovery runner flag (no firmware upgrade stages). Lab/gated; not the production CSV path.
+5. **Production worker host** (`MikrotikWorkerHost`) — default path: Kestrel firmware HTTP, Serilog, CSV watcher, in-memory scheduler, router execution workers, upgrade services.
 
 ```mermaid
 flowchart LR

@@ -210,11 +210,13 @@ public sealed class ImportedCsvPathRegistrationTests
     }
 
     /// <summary>
-    /// Reads a named column for a 1-based row from a CSV path.
+    /// Reads a named column for a 1-based row from a CSV path. Shares read/write/delete so polling never blocks
+    /// the writer's atomic replace or the archive move while the scheduler is running.
     /// </summary>
     private static string ReadColumn(string path, int rowNumber, string column)
     {
-        using StreamReader reader = new(path, Encoding.UTF8);
+        using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using StreamReader reader = new(stream, Encoding.UTF8);
         using CsvHelper.CsvReader csv = new(
             reader,
             new CsvHelper.Configuration.CsvConfiguration(System.Globalization.CultureInfo.InvariantCulture)

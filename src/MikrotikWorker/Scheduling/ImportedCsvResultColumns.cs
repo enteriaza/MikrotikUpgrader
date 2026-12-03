@@ -3,7 +3,7 @@
 //
 // Description:
 // Names and formatters for application-owned result columns appended to the
-// imported Accepted CSV (UpgradeStarted, UpgradeCompleted, Result). These are
+// imported Accepted CSV (UpgradeStarted, UpgradeCompleted, Result, OspfMigration). These are
 // ignored by import mapping and never become job inputs. Result text is truncated
 // and categorized for concise operator-facing outcomes.
 //
@@ -26,13 +26,28 @@ internal static class ImportedCsvResultColumns
     /// <summary>Column holding the concise terminal Result string.</summary>
     public const string Result = "Result";
 
+    /// <summary>Column holding the OSPF migration status (NotRequired, Migrated, Failed, DetectionFailed, ...).</summary>
+    public const string OspfMigration = "OspfMigration";
+
     /// <summary>All result column names in append order.</summary>
     public static readonly string[] All =
     [
         UpgradeStarted,
         UpgradeCompleted,
         Result,
+        OspfMigration,
     ];
+
+    /// <summary>
+    /// OSPF migration status for the CSV; empty when no upgrade attempt reached the OSPF decision.
+    /// </summary>
+    public static string FormatOspfMigration(MikrotikScheduledJob job)
+    {
+        ArgumentNullException.ThrowIfNull(job);
+        return job.OspfMigration is { } status and not Upgrade.OspfMigrationStatus.NotEvaluated
+            ? status.ToString()
+            : string.Empty;
+    }
 
     /// <summary>
     /// Returns <c>true</c> when <paramref name="header"/> matches a result column (case-insensitive).
@@ -85,6 +100,11 @@ internal static class ImportedCsvResultColumns
     /// </summary>
     private static string FormatFailed(string? detail, MikrotikScheduledJob job)
     {
+        if (job.OspfFailureCodes.Count > 0)
+        {
+            return Concise($"Failed - OSPF [{string.Join(",", job.OspfFailureCodes)}]", detail);
+        }
+
         if (job.LastRetryFailureCategory is JobRetryFailureCategory.Connection
             or JobRetryFailureCategory.FirmwareTransport)
         {

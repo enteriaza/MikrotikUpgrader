@@ -35,6 +35,16 @@ try
         return;
     }
 
+    if (MikrotikWorker.Upgrade.Ospf.OspfPreflightRunner.IsRequested(args))
+    {
+        Log.Information("Running live read-only OSPF fleet pre-flight");
+        int exitCode = await MikrotikWorker.Upgrade.Ospf.OspfPreflightRunner
+            .RunAsync(args)
+            .ConfigureAwait(false);
+        Environment.ExitCode = exitCode;
+        return;
+    }
+
     if (PackageCompatibilityAuditRunner.IsFixtureAuditRequested(args))
     {
         Log.Information("Running non-live package compatibility fixture audit");
