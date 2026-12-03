@@ -572,11 +572,10 @@ internal static class OspfTemplateCleanupClassifier
                 $"Protected backhaul '{bh.Interface}' {bh.NetworkCidr} is passive; refusing cleanup. No deletion was attempted.");
         }
 
-        if (!string.Equals(row.Type, "ptp", StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(row.Type, "point-to-point", StringComparison.OrdinalIgnoreCase))
+        if (!OspfBackhaulType.Matches(row.Type, bh.Type))
         {
             throw new InvalidOperationException(
-                $"Protected backhaul '{bh.Interface}' type is '{row.Type}', expected ptp; refusing cleanup. No deletion was attempted.");
+                $"Protected backhaul '{bh.Interface}' type is '{row.Type}', expected {bh.Type}; refusing cleanup. No deletion was attempted.");
         }
 
         if (!string.Equals(row.Cost, OspfMigrationPlanner.FleetBackhaulCost.ToString(), StringComparison.Ordinal))

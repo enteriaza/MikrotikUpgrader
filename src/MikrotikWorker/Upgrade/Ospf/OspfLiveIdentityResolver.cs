@@ -125,13 +125,17 @@ internal static class OspfLiveIdentityResolver
             OspfFleetNaming.BackboneAreaId,
             "backbone",
             errors);
+        string? siteSourceAreaId = plan.Areas
+            .FirstOrDefault(static a => !a.IsBackbone && !string.IsNullOrWhiteSpace(a.SourceAreaId))
+            ?.SourceAreaId;
         OspfAreaRow? site = ResolveExpectedArea(
             eligibleAreas,
             liveInstanceName,
             expectedSite,
             derivedRid,
             "site",
-            errors);
+            errors,
+            siteSourceAreaId);
 
         if (errors.Count > 0 || backbone is null || site is null)
         {
@@ -322,6 +326,7 @@ internal static class OspfLiveIdentityResolver
                 {
                     Name = MapArea(a.Name),
                     AreaId = a.AreaId,
+                    SourceAreaId = a.SourceAreaId,
                     IsBackbone = a.IsBackbone,
                     TargetType = a.TargetType,
                     NoSummaries = a.NoSummaries,
@@ -398,6 +403,7 @@ internal static class OspfLiveIdentityResolver
     /// <param name="expectedAreaId">Deterministic area-id; an unset live backbone area-id is treated as <c>0.0.0.0</c>.</param>
     /// <param name="role">Role label (<c>backbone</c> or <c>site</c>) used in error messages.</param>
     /// <param name="errors">Receives a message for every violation found.</param>
+    /// <param name="sourceAreaId">Area-id the live area has before the migration renumbers it to <paramref name="expectedAreaId"/>; null when not renumbered.</param>
     /// <returns>The matching area, or null when it is missing, ambiguous, owned by another instance, or has an incompatible area-id.</returns>
     private static OspfAreaRow? ResolveExpectedArea(
         IReadOnlyList<OspfAreaRow> liveAreas,
@@ -405,15 +411,20 @@ internal static class OspfLiveIdentityResolver
         string expectedName,
         string expectedAreaId,
         string role,
-        List<string> errors)
+        List<string> errors,
+        string? sourceAreaId = null)
     {
+        bool IdMatches(string? id) =>
+            string.Equals(id, expectedAreaId, StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrWhiteSpace(sourceAreaId)
+                && string.Equals(id, sourceAreaId, StringComparison.OrdinalIgnoreCase));
+
         List<OspfAreaRow> emptyInstance = liveAreas
             .Where(static a => string.IsNullOrWhiteSpace(a.Instance))
             .ToList();
         if (emptyInstance.Any(a =>
                 string.Equals(a.Name, expectedName, StringComparison.OrdinalIgnoreCase)
-                || (!string.IsNullOrWhiteSpace(a.AreaId)
-                    && string.Equals(a.AreaId.Trim(), expectedAreaId, StringComparison.OrdinalIgnoreCase))))
+                || (!string.IsNullOrWhiteSpace(a.AreaId) && IdMatches(a.AreaId.Trim()))))
         {
             errors.Add(
                 $"Live OSPF {role} area '{expectedName}' (area-id={expectedAreaId}) has empty instance ownership; "
@@ -454,11 +465,8 @@ internal static class OspfLiveIdentityResolver
 
             // Fallback: unique area-id under the live instance (legacy names without -v2 suffix).
             List<OspfAreaRow> byAreaIdFallback = underInstance
-                .Where(a =>
-                    string.Equals(
-                        string.IsNullOrWhiteSpace(a.AreaId) ? OspfFleetNaming.BackboneAreaId : a.AreaId.Trim(),
-                        expectedAreaId,
-                        StringComparison.OrdinalIgnoreCase))
+                .Where(a => IdMatches(
+                    string.IsNullOrWhiteSpace(a.AreaId) ? OspfFleetNaming.BackboneAreaId : a.AreaId.Trim()))
                 .ToList();
             if (byAreaIdFallback.Count == 1)
             {
@@ -489,7 +497,7 @@ internal static class OspfLiveIdentityResolver
             liveAreaId = OspfFleetNaming.BackboneAreaId;
         }
 
-        if (!string.Equals(liveAreaId, expectedAreaId, StringComparison.OrdinalIgnoreCase))
+        if (!IdMatches(liveAreaId))
         {
             errors.Add(
                 $"Live {role} area '{area.Name}' area-id '{area.AreaId ?? "<unset>"}' is incompatible with "
@@ -498,11 +506,8 @@ internal static class OspfLiveIdentityResolver
         }
 
         List<OspfAreaRow> byAreaId = underInstance
-            .Where(a =>
-                string.Equals(
-                    string.IsNullOrWhiteSpace(a.AreaId) ? OspfFleetNaming.BackboneAreaId : a.AreaId.Trim(),
-                    expectedAreaId,
-                    StringComparison.OrdinalIgnoreCase))
+            .Where(a => IdMatches(
+                string.IsNullOrWhiteSpace(a.AreaId) ? OspfFleetNaming.BackboneAreaId : a.AreaId.Trim()))
             .ToList();
         if (byAreaId.Count > 1)
         {

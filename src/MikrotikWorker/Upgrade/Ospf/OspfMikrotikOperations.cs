@@ -599,6 +599,18 @@ internal sealed class OspfMikrotikOperations(ILogger<OspfMikrotikOperations> log
         set.AddParameter(".id", areaId);
         // Keep area→instance association valid after instance rename (e.g. default → default-v2).
         set.AddParameter("instance", instanceName);
+        string? liveAreaId = Field(existing, "area-id");
+        if (!string.IsNullOrWhiteSpace(area.SourceAreaId)
+            && string.Equals(liveAreaId, area.SourceAreaId, StringComparison.Ordinal))
+        {
+            set.AddParameter("area-id", area.AreaId);
+            logger.LogWarning(
+                "OSPF area '{Name}' area-id renumbered {Old} → {New} (Loopback Router ID)",
+                area.Name,
+                liveAreaId,
+                area.AreaId);
+        }
+
         set.AddParameter("type", area.TargetType);
         if (area.DefaultCost is not null)
         {
@@ -692,6 +704,22 @@ internal sealed class OspfMikrotikOperations(ILogger<OspfMikrotikOperations> log
                 $"Refusing backhaul ensure for '{template.Interface}': cost must be {OspfMigrationPlanner.FleetBackhaulCost}.");
         }
 
+        if (!OspfBackhaulType.IsAllowed(template.Type))
+        {
+            throw new OspfBackboneMutationGuardException(
+                $"Refusing backhaul ensure for '{template.Interface}': type '{template.Type}' is not ptp, broadcast or ptmp.");
+        }
+
+        if (!OspfBackhaulType.IsPtp(template.Type))
+        {
+            logger.LogWarning(
+                "Backhaul '{Interface}' {Network} kept on source network type '{Type}' (not converted to ptp); "
+                + "the peer must use the same type",
+                template.Interface,
+                template.NetworkCidr,
+                template.Type);
+        }
+
         List<ITikReSentence> rows = (await connection
                 .CreateCommand("/routing/ospf/interface-template/print")
                 .ExecuteListAsync(cancellationToken)
@@ -722,9 +750,7 @@ internal sealed class OspfMikrotikOperations(ILogger<OspfMikrotikOperations> log
             // NEVER send =passive=… on an active backhaul set/add. Clear only via /unset.
             bool needsPassiveClear = IsFlagPresent(Field(existing, "passive"));
             bool disabled = IsTruthy(Field(existing, "disabled"));
-            string? type = Field(existing, "type");
-            bool typeOk = string.Equals(type, "ptp", StringComparison.OrdinalIgnoreCase)
-                          || string.Equals(type, "point-to-point", StringComparison.OrdinalIgnoreCase);
+            bool typeOk = OspfBackhaulType.Matches(Field(existing, "type"), template.Type);
             bool costOk = string.Equals(
                 Field(existing, "cost"),
                 template.Cost.ToString(CultureInfo.InvariantCulture),
@@ -749,7 +775,7 @@ internal sealed class OspfMikrotikOperations(ILogger<OspfMikrotikOperations> log
                 ITikCommand set = connection.CreateCommand("/routing/ospf/interface-template/set");
                 set.AddParameter(".id", id);
                 set.AddParameter("disabled", "no");
-                set.AddParameter("type", "ptp");
+                set.AddParameter("type", template.Type);
                 set.AddParameter("cost", template.Cost.ToString(CultureInfo.InvariantCulture));
                 // Intentionally omit passive — sending passive=no enables the flag on ROS7.
                 await set.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -764,7 +790,7 @@ internal sealed class OspfMikrotikOperations(ILogger<OspfMikrotikOperations> log
         add.AddParameter("area", template.AreaName);
         add.AddParameter("interfaces", template.Interface);
         add.AddParameter("networks", template.NetworkCidr);
-        add.AddParameter("type", "ptp");
+        add.AddParameter("type", template.Type);
         add.AddParameter("cost", template.Cost.ToString(CultureInfo.InvariantCulture));
         add.AddParameter("disabled", "no");
         // Do not add passive parameter — default is active.

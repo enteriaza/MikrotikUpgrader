@@ -89,6 +89,18 @@ Migration exists to move **legacy** configurations into the **target** fleet arc
   - a backbone customer pool that activates only on dynamic `<pppoe-…>` sessions with no neighbour.
 - An active PTP interface that is not a backhaul and has no Full neighbour becomes passive under fleet policy. With a Full neighbour it remains a hard stop.
 - RouterOS 7 active backbone PTP templates that set only `networks=` or only `interfaces=` resolve the missing half to exactly one local `/30`/`/31`; the source template is recorded as superseded so cleanup removes it once the full backhaul template is in place. Zero (interfaces-only) or several matches remain a hard stop.
+- **Broadcast / ptmp backhauls are kept on their source type, not converted to PTP** (changing one end breaks the adjacency). A backbone network on a single explicit, non-passive `broadcast`/`ptmp` interface (v6) or template (v7) whose subnet has a Full neighbour is a backhaul; the neighbour is correlated by interface or, because RouterOS 7 omits it, by address inside the subnet. Ensure, verification and cleanup compare against the planned type. Each one is logged and flagged as the `NonPtpBackhaul` pre-flight warning. An adjacency on a template with no explicit type (`default`/unset) remains a hard stop.
+
+### Fleet remediation
+
+The planner corrects these drift patterns instead of blocking; each one adds a note and a pre-flight warning code.
+
+| Drift | Remediation | Warning |
+|---|---|---|
+| Router ID loopback `/32` advertised in the site area | Planned as the passive backbone loopback; the site-area source template is recorded as superseded so cleanup removes it | `LoopbackMovedToBackbone` |
+| Site matcher network (`/16` or longer, containing no loopback) contains backbone backhaul subnets | The network is replaced by its CIDR remainder after subtracting the backhauls (for example `10.12.34.0/24` minus `.80/30` and `.84/30`), so the passive site template never matches a backhaul. The MGMT area-range still summarises the full `/24`; verification accepts the carved set plus the backhauls as coverage | `SiteMatcherCarved` |
+| Site area-id differs from the Loopback Router ID | Renumbered to the Router ID (`area-id` is set on the existing area) only when the router has exactly one site area, no other area uses the Router ID, and every non-Down neighbour is on a planned backbone backhaul. Otherwise it remains a hard stop with the reason | `SiteAreaRenumbered` |
+| Broadcast / ptmp backhaul | Kept as is (see above) | `NonPtpBackhaul` |
 
 ### Backhaul cost
 
@@ -126,7 +138,7 @@ Migration exists to move **legacy** configurations into the **target** fleet arc
 |---|---|
 | Loopback `/32` in `10.0.0.0/8` | Router-id eligibility |
 | Management hosts in `10.0.0.0/8` | Management `/24` derivation |
-| Active backhaul exact `/30`, PTP, cost `10` | Backbone adjacency role |
+| Active backhaul exact `/30`, PTP (or source broadcast/ptmp), cost `10` | Backbone adjacency role |
 | Site-matcher aggregates `100.64.0.0/10` and `172.16.0.0/12` | Consolidation of PPPoE/customer-style matchers (not universal “all traffic must be in these nets”) |
 | Backbone area-id `0.0.0.0`; site area-id = Loopback IP | Fleet OSPF naming |
 

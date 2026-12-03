@@ -63,11 +63,11 @@ public sealed class OspfPlannerInertAndHalfSpecifiedTests
     }
 
     /// <summary>
-    /// Scenario: a v6 backbone /30 on a non-PTP interface that has a Full neighbour (a real, unclassifiable adjacency).
-    /// Expected: the plan still fails closed.
+    /// Scenario: a v6 backbone /30 on an explicit broadcast interface that has a Full neighbour.
+    /// Expected: the plan succeeds with a broadcast backhaul (not converted to ptp) and a flagged note.
     /// </summary>
     [Fact]
-    public void V6_BackboneNetworkOnNonPtpInterfaceWithFullNeighbour_StillFails()
+    public void V6_BackboneNetworkOnBroadcastInterfaceWithFullNeighbour_KeepsBroadcast()
     {
         OspfCaptureSnapshot snapshot = V6(
             networks: [.. BaselineNetworks, Net("backbone", "10.0.0.4/30")],
@@ -77,8 +77,31 @@ public sealed class OspfPlannerInertAndHalfSpecifiedTests
 
         OspfPlanValidationResult result = OspfMigrationPlanner.Build(snapshot);
 
-        Assert.False(result.Succeeded);
-        Assert.Contains(result.Plan.ValidationErrors, e => e.Contains("10.0.0.4/30", StringComparison.Ordinal));
+        Assert.True(result.Succeeded, string.Join("; ", result.Plan.ValidationErrors));
+        OspfPlanBackhaulTemplate broadcast = Assert.Single(result.Plan.ActiveBackhauls, b => b.Interface == "ether2");
+        Assert.Equal("broadcast", broadcast.Type);
+        Assert.Equal("10.0.0.4/30", broadcast.NetworkCidr);
+        Assert.Equal("ptp", Assert.Single(result.Plan.ActiveBackhauls, b => b.Interface == "ether1").Type);
+        Assert.Contains(result.Plan.NormalisationNotes, n =>
+            n.StartsWith(OspfMigrationPlanner.NonPtpBackhaulNotePrefix, StringComparison.Ordinal) && n.Contains("'ether2'", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// Scenario: a v6 backbone /30 on a broadcast interface with no OSPF neighbour.
+    /// Expected: it is a stub advertisement, not a backhaul.
+    /// </summary>
+    [Fact]
+    public void V6_BackboneNetworkOnBroadcastInterfaceWithoutNeighbour_IsNotABackhaul()
+    {
+        OspfCaptureSnapshot snapshot = V6(
+            networks: [.. BaselineNetworks, Net("backbone", "10.0.0.4/30")],
+            interfaces: [Iface("ether1", "ptp", "100"), Iface("ether2", "broadcast", "10")],
+            addresses: [.. BaselineAddresses, Addr("10.0.0.5/30", "10.0.0.4", "ether2")]);
+
+        OspfPlanValidationResult result = OspfMigrationPlanner.Build(snapshot);
+
+        Assert.True(result.Succeeded, string.Join("; ", result.Plan.ValidationErrors));
+        Assert.Equal("ether1", Assert.Single(result.Plan.ActiveBackhauls).Interface);
     }
 
     /// <summary>

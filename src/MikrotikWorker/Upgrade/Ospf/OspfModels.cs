@@ -659,6 +659,10 @@ internal sealed class OspfPlanArea
     /// </summary>
     public required string AreaId { get; init; }
     /// <summary>
+    /// Live area-id the area currently has when the migration renumbers it to <see cref="AreaId"/>; null when unchanged.
+    /// </summary>
+    public string? SourceAreaId { get; init; }
+    /// <summary>
     /// True when this planned area is the backbone area.
     /// </summary>
     public required bool IsBackbone { get; init; }
@@ -726,7 +730,8 @@ internal sealed class OspfPlanBackhaulTemplate
     /// </summary>
     public int Cost { get; init; } = 10;
     /// <summary>
-    /// OSPF area or interface type string.
+    /// RouterOS 7 network type: <c>ptp</c> (fleet standard), or <c>broadcast</c>/<c>ptmp</c> for a backhaul kept on its
+    /// source type because changing one end would break the adjacency.
     /// </summary>
     public string Type { get; init; } = "ptp";
     /// <summary>

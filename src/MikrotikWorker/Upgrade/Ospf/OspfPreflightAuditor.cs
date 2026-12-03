@@ -156,6 +156,27 @@ internal sealed class OspfPreflightAuditor(
     /// </summary>
     internal const string UnusedConfigurationWarning = "UnusedOspfConfig";
 
+    /// <summary>Warning code for a backhaul kept on broadcast/ptmp instead of ptp.</summary>
+    internal const string NonPtpBackhaulWarning = "NonPtpBackhaul";
+
+    /// <summary>Warning code for the Router ID loopback moved from the site area to the backbone.</summary>
+    internal const string LoopbackMovedWarning = "LoopbackMovedToBackbone";
+
+    /// <summary>Warning code for a site matcher carved around backhaul subnets.</summary>
+    internal const string SiteMatcherCarvedWarning = "SiteMatcherCarved";
+
+    /// <summary>Warning code for a site area-id renumbered to the Loopback Router ID.</summary>
+    internal const string SiteAreaRenumberedWarning = "SiteAreaRenumbered";
+
+    /// <summary>Planner note prefixes that raise a pre-flight warning code.</summary>
+    private static readonly (string Prefix, string Code)[] PlanWarningPrefixes =
+    [
+        (OspfMigrationPlanner.NonPtpBackhaulNotePrefix, NonPtpBackhaulWarning),
+        (OspfMigrationPlanner.LoopbackMovedNotePrefix, LoopbackMovedWarning),
+        (OspfMigrationPlanner.SiteMatcherCarvedNotePrefix, SiteMatcherCarvedWarning),
+        (OspfMigrationPlanner.SiteAreaRenumberedNotePrefix, SiteAreaRenumberedWarning),
+    ];
+
     /// <summary>
     /// Audits every valid unique router concurrently. Invalid and duplicate rows are reported without connecting.
     /// </summary>
@@ -345,9 +366,18 @@ internal sealed class OspfPreflightAuditor(
         }
 
         OspfPlanValidationResult validation = OspfMigrationPlanner.Build(snapshot);
+        List<string> flaggedNotes = validation.Plan.NormalisationNotes
+            .Where(static n => PlanWarningPrefixes.Any(p => n.StartsWith(p.Prefix, StringComparison.Ordinal)))
+            .ToList();
+        warnings.AddRange(PlanWarningPrefixes
+            .Where(p => flaggedNotes.Any(n => n.StartsWith(p.Prefix, StringComparison.Ordinal)))
+            .Select(static p => p.Code));
         if (validation.Succeeded)
         {
-            return Record(OspfPreflightDisposition.UpgradeWithMigration, [], presence.Detail);
+            string? detail = flaggedNotes.Count == 0
+                ? presence.Detail
+                : string.Join("; ", new[] { presence.Detail }.Where(static d => !string.IsNullOrWhiteSpace(d)).Concat(flaggedNotes));
+            return Record(OspfPreflightDisposition.UpgradeWithMigration, [], detail);
         }
 
         IReadOnlyList<string> errors = validation.Plan.ValidationErrors;

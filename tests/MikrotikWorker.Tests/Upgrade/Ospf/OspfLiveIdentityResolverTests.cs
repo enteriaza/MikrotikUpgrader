@@ -50,6 +50,56 @@ public sealed class OspfLiveIdentityResolverTests
     }
 
     /// <summary>
+    /// Scenario: the planner renumbers the site area from 10.16.254.11 to the Loopback Router ID 10.16.0.11, and the
+    /// live site area still has the source area-id.
+    /// Expected: the site area binds (with SourceAreaId carried into the remapped plan); without SourceAreaId it fails.
+    /// </summary>
+    [Fact]
+    public void Resolve_BindsRenumberedSiteArea_ByPlannedSourceAreaId()
+    {
+        OspfMigrationPlan logical = Ros6LogicalPlan();
+        OspfPlanArea site = logical.Areas.Single(static a => !a.IsBackbone);
+        OspfPlanArea renumbered = new()
+        {
+            Name = site.Name,
+            AreaId = "10.16.0.11",
+            SourceAreaId = "10.16.254.11",
+            IsBackbone = false,
+            TargetType = site.TargetType,
+            DefaultCost = site.DefaultCost,
+        };
+        OspfMigrationPlan plan = ClonePlan(logical, areas: [logical.Areas.Single(static a => a.IsBackbone), renumbered]);
+        OspfV7Inventory live = LiveDefaultV2Inventory(routerId: "10.16.0.11");
+        live = new OspfV7Inventory
+        {
+            CaptureStatus = live.CaptureStatus,
+            Instances = live.Instances,
+            Areas = live.Areas
+                .Select(static a => a.AreaId == "10.16.0.11"
+                    ? new OspfAreaRow { Id = a.Id, Name = a.Name, AreaId = "10.16.254.11", Instance = a.Instance, Type = a.Type, DefaultCost = a.DefaultCost }
+                    : a)
+                .ToList(),
+        };
+
+        OspfLiveIdentityResolutionResult result = OspfLiveIdentityResolver.Resolve(
+            plan,
+            live,
+            OspfTestBaselines.LoopbackSlash32("10.16.0.11"));
+
+        Assert.True(result.Succeeded, result.Detail);
+        Assert.Equal("BR01.POP011.016.Tommy-v2", result.Binding!.Areas["BR01.POP011.016.Tommy"].LiveName);
+        OspfPlanArea remappedSite = OspfLiveIdentityResolver.RemapPlan(plan, result.Binding).Areas.Single(static a => !a.IsBackbone);
+        Assert.Equal("10.16.0.11", remappedSite.AreaId);
+        Assert.Equal("10.16.254.11", remappedSite.SourceAreaId);
+
+        OspfLiveIdentityResolutionResult withoutSource = OspfLiveIdentityResolver.Resolve(
+            logical,
+            live,
+            OspfTestBaselines.LoopbackSlash32("10.16.0.11"));
+        Assert.False(withoutSource.Succeeded);
+    }
+
+    /// <summary>
     /// Scenario: the plan router-id is 198.18.0.1 while the live Loopback is 10.16.0.11.
     /// Expected: resolution fails with an error containing "does not match Loopback".
     /// Invariant: the plan router-id must agree with the Loopback address.
@@ -1075,7 +1125,8 @@ public sealed class OspfLiveIdentityResolverTests
     private static OspfMigrationPlan ClonePlan(
         OspfMigrationPlan plan,
         string? instanceName = null,
-        string? routerId = null) =>
+        string? routerId = null,
+        IReadOnlyList<OspfPlanArea>? areas = null) =>
         new()
         {
             ImportId = plan.ImportId,
@@ -1094,7 +1145,7 @@ public sealed class OspfLiveIdentityResolverTests
             LoopbackInterfaceName = plan.LoopbackInterfaceName,
             LoopbackCidr = plan.LoopbackCidr,
             DerivedManagementCidr = plan.DerivedManagementCidr,
-            Areas = plan.Areas,
+            Areas = areas ?? plan.Areas,
             AreaRanges = plan.AreaRanges,
             ActiveBackhauls = plan.ActiveBackhauls,
             PassiveLoopbacks = plan.PassiveLoopbacks,

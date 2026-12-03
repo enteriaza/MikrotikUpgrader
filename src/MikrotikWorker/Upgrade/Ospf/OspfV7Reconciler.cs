@@ -587,7 +587,7 @@ internal sealed class OspfV7MigrationVerifier(
                     && string.Equals(t.Area, bh.AreaName, StringComparison.OrdinalIgnoreCase)
                     && string.Equals(t.Interfaces, bh.Interface, StringComparison.Ordinal)
                     && string.Equals(Normalize(t.Networks), bh.NetworkCidr, StringComparison.Ordinal)
-                    && string.Equals(t.Type, "ptp", StringComparison.OrdinalIgnoreCase))
+                    && OspfBackhaulType.Matches(t.Type, bh.Type))
                 .ToList();
             if (matches.Count == 0)
             {
@@ -840,6 +840,15 @@ internal sealed class OspfV7MigrationVerifier(
             return errors;
         }
 
+        List<OspfIpPrefix> backhaulNets = [];
+        foreach (OspfPlanBackhaulTemplate bh in livePlan.ActiveBackhauls)
+        {
+            if (OspfIpPrefix.TryParse(bh.NetworkCidr, out OspfIpPrefix p))
+            {
+                backhaulNets.Add(p);
+            }
+        }
+
         foreach (string derivedCidr in derivedSet)
         {
             if (!OspfIpPrefix.TryParse(derivedCidr, out OspfIpPrefix mgmt))
@@ -849,9 +858,11 @@ internal sealed class OspfV7MigrationVerifier(
                 continue;
             }
 
+            // A site /24 carved around backhaul /30s covers the summary together with those backhauls.
             OspfPlanSiteNetworkTemplate? siteWithMgmt = livePlan.PassiveSiteNetworks.FirstOrDefault(s =>
                 OspfNetworkList.TryParseAll(s.NetworkCidr, out List<OspfIpPrefix> nets, out _)
-                && nets.Any(n => n.Equals(mgmt) || n.Contains(mgmt)));
+                && (nets.Any(n => n.Equals(mgmt) || n.Contains(mgmt))
+                    || OspfSiteMatcherCarve.CoversCarved(mgmt, nets, backhaulNets)));
             if (siteWithMgmt is null)
             {
                 errors.Add(

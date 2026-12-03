@@ -345,7 +345,7 @@ Per router it reads identity and version, then runs the OSPF usage check. OSPF c
 `ospf-preflight-<timestamp>.csv` has one row per input row. The `Disposition` column holds one of the following values:
 
 - `UpgradeWithoutMigration`: OSPF is not in use. The `Warnings` column shows `UnusedOspfConfig` when enabled OSPF entries exist anyway.
-- `UpgradeWithMigration`: OSPF is in use and the plan validates.
+- `UpgradeWithMigration`: OSPF is in use and the plan validates. The `Warnings` column flags the planner's automatic fixes, and the matching notes are in `Detail`: `NonPtpBackhaul` (a broadcast/ptmp backhaul kept on its type), `LoopbackMovedToBackbone`, `SiteMatcherCarved` and `SiteAreaRenumbered`. See [docs/backup-and-ospf.md](docs/backup-and-ospf.md#fleet-remediation).
 - `BlockedPlanInvalid`, `BlockedCaptureFailed` or `BlockedDetectionFailed`: RouterOS 7 would not be attempted. Planner failure codes are in `FailureCodes`.
 - `Unreachable`, `SkippedInput` or `Cancelled`.
 

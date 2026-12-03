@@ -28,6 +28,19 @@ internal static class OspfMigrationPlanner
     /// OSPF cost applied to every active backbone PTP backhaul under the fleet standard.
     /// </summary>
     public const int FleetBackhaulCost = 10;
+
+    /// <summary>Note prefix for a backhaul kept on its broadcast/ptmp source network type.</summary>
+    public const string NonPtpBackhaulNotePrefix = "Non-PTP backhaul: ";
+
+    /// <summary>Note prefix for the Router ID loopback moved from a site area to the backbone.</summary>
+    public const string LoopbackMovedNotePrefix = "Loopback moved to backbone: ";
+
+    /// <summary>Note prefix for a site matcher carved around backbone backhaul subnets.</summary>
+    public const string SiteMatcherCarvedNotePrefix = "Site matcher carved: ";
+
+    /// <summary>Note prefix for a site area-id renumbered to the Loopback Router ID.</summary>
+    public const string SiteAreaRenumberedNotePrefix = "Site area renumbered: ";
+
     /// <summary>
     /// Area ID of the OSPF backbone area.
     /// </summary>
@@ -259,9 +272,11 @@ internal static class OspfMigrationPlanner
                 areas,
                 backboneName,
                 areaNameById,
+                loopbackRid.LoopbackCidr,
                 backhauls,
                 loopbacks,
                 sites,
+                supersededBackhauls,
                 errors,
                 notes);
         }
@@ -272,6 +287,7 @@ internal static class OspfMigrationPlanner
                 areas,
                 backboneName,
                 areaNameById,
+                loopbackRid.LoopbackCidr,
                 backhauls,
                 loopbacks,
                 sites,
@@ -355,8 +371,9 @@ internal static class OspfMigrationPlanner
         // Record superseded source identities as positive KnownLegacy provenance for cleanup.
         OspfSiteConsolidationResult consolidation =
             OspfSiteMatcherConsolidation.ConsolidateWithProvenance(sites, ranges, notes);
-        sites = consolidation.Consolidated.ToList();
         List<OspfSupersededTemplateIdentity> superseded = [.. consolidation.Superseded, .. supersededBackhauls];
+        loopbacks = loopbacks.DistinctBy(static l => l.NetworkCidr, StringComparer.Ordinal).ToList();
+        sites = OspfSiteMatcherCarve.Carve(consolidation.Consolidated, sites, backhauls, loopbacks, superseded, notes);
 
         OspfPlanArea? siteArea = areas.FirstOrDefault(static a => !a.IsBackbone);
         if (siteArea is not null
@@ -374,8 +391,32 @@ internal static class OspfMigrationPlanner
             && siteArea is not null
             && !string.Equals(siteArea.AreaId, routerId, StringComparison.OrdinalIgnoreCase))
         {
-            errors.Add(
-                $"Site area '{siteArea.Name}' area-id '{siteArea.AreaId}' does not equal Loopback Router ID '{routerId}'.");
+            string? blocker = SiteAreaRenumberBlocker(eligible, areas, routerId, backhauls);
+            if (blocker is not null)
+            {
+                errors.Add(
+                    $"Site area '{siteArea.Name}' area-id '{siteArea.AreaId}' does not equal Loopback Router ID '{routerId}' "
+                    + $"and cannot be renumbered safely: {blocker}");
+            }
+            else
+            {
+                int index = areas.IndexOf(siteArea);
+                areas[index] = new OspfPlanArea
+                {
+                    Name = siteArea.Name,
+                    AreaId = routerId,
+                    SourceAreaId = siteArea.AreaId,
+                    IsBackbone = false,
+                    TargetType = siteArea.TargetType,
+                    NoSummaries = siteArea.NoSummaries,
+                    DefaultCost = siteArea.DefaultCost,
+                    SourceDefaultCost = siteArea.SourceDefaultCost,
+                };
+                notes.Add(
+                    $"{SiteAreaRenumberedNotePrefix}site area '{siteArea.Name}' area-id '{siteArea.AreaId}' will be "
+                    + $"renumbered to Loopback Router ID '{routerId}'; every OSPF adjacency is on a backbone backhaul, "
+                    + "so no neighbour shares the site area.");
+            }
         }
 
         List<OspfV3ObjectRef> v3 = snapshot.OspfV3Objects.ToList();
@@ -434,9 +475,11 @@ internal static class OspfMigrationPlanner
     /// <param name="areas">Planned areas used to resolve area references.</param>
     /// <param name="backboneName">Name of the backbone area.</param>
     /// <param name="areaNameById">Area names keyed by area ID.</param>
+    /// <param name="loopbackCidr">Loopback /32 selected as the Router ID; a site-area advertisement of it moves to the backbone.</param>
     /// <param name="backhauls">Receives active backbone PTP backhaul templates.</param>
     /// <param name="loopbacks">Receives passive backbone loopback templates.</param>
     /// <param name="sites">Receives passive site network matchers.</param>
+    /// <param name="superseded">Receives source templates replaced by a planned template.</param>
     /// <param name="errors">Receives validation errors.</param>
     /// <param name="notes">Receives normalisation notes.</param>
     private static void ClassifyFromV6(
@@ -444,9 +487,11 @@ internal static class OspfMigrationPlanner
         List<OspfPlanArea> areas,
         string backboneName,
         Dictionary<string, string> areaNameById,
+        string? loopbackCidr,
         List<OspfPlanBackhaulTemplate> backhauls,
         List<OspfPlanLoopbackTemplate> loopbacks,
         List<OspfPlanSiteNetworkTemplate> sites,
+        List<OspfSupersededTemplateIdentity> superseded,
         List<string> errors,
         List<string> notes)
     {
@@ -579,6 +624,18 @@ internal static class OspfMigrationPlanner
                     continue;
                 }
 
+                string backhaulType = OspfBackhaulType.Ptp;
+                if (matches.Count == 0
+                    && TryMatchNonPtpBackhaulV6(snapshot, prefix) is { } nonPtp)
+                {
+                    matches.Add(nonPtp.Match);
+                    backhaulType = nonPtp.Type;
+                    notes.Add(
+                        $"{NonPtpBackhaulNotePrefix}'{nonPtp.Match.Iface.Interface}' {prefix.ToCidrString()} is an active "
+                        + $"{nonPtp.Type} backhaul with a Full neighbour; it keeps network type {nonPtp.Type} (not converted "
+                        + "to ptp).");
+                }
+
                 if (matches.Count != 1)
                 {
                     errors.Add(
@@ -600,7 +657,7 @@ internal static class OspfMigrationPlanner
                     Interface = matchedIface.Interface!,
                     NetworkCidr = matchedSubnet.ToCidrString(),
                     Cost = FleetBackhaulCost,
-                    Type = "ptp",
+                    Type = backhaulType,
                     Passive = false,
                     SourceCost = matchedIface.Cost,
                 });
@@ -611,6 +668,22 @@ internal static class OspfMigrationPlanner
                         $"Backhaul '{matchedIface.Interface}' source cost '{matchedIface.Cost}' normalised to {FleetBackhaulCost}.");
                 }
 
+                continue;
+            }
+
+            if (prefix.PrefixLength == 32
+                && string.Equals(prefix.ToCidrString(), loopbackCidr, StringComparison.Ordinal))
+            {
+                OspfIpAddressRow? addr = snapshot.IpAddresses.FirstOrDefault(a =>
+                    OspfIpPrefix.TryParseHost(a.Address, out uint host, out _)
+                    && host == prefix.NetworkAddress);
+                AddLoopbackMovedToBackbone(loopbacks, backboneName, areaName, prefix.ToCidrString(), addr?.Interface, notes);
+                superseded.Add(OspfTemplateSemanticIdentity.FromCaptured(
+                    areaName,
+                    OspfSiteMatcherConsolidation.AllInterfaces,
+                    prefix.ToCidrString(),
+                    passive: true,
+                    semantics: null));
                 continue;
             }
 
@@ -675,6 +748,119 @@ internal static class OspfMigrationPlanner
                 $"{pppoeSessions} active OSPF interface(s) are dynamic PPPoE customer sessions with no neighbour; "
                 + "they are not backhauls and become passive under fleet policy.");
         }
+    }
+
+    /// <summary>
+    /// Returns why the site area-id cannot be renumbered to <paramref name="routerId"/>, or null when it can: the
+    /// router must have exactly one site area, no other area may already use the Router ID, and every live adjacency
+    /// must be on a planned backbone backhaul (a neighbour inside the site area would lose its adjacency).
+    /// </summary>
+    private static string? SiteAreaRenumberBlocker(
+        OspfCaptureSnapshot snapshot,
+        List<OspfPlanArea> areas,
+        string routerId,
+        List<OspfPlanBackhaulTemplate> backhauls)
+    {
+        int siteAreas = areas.Count(static a => !a.IsBackbone);
+        if (siteAreas != 1)
+        {
+            return $"{siteAreas} site areas are configured.";
+        }
+
+        if (areas.Any(a => string.Equals(a.AreaId, routerId, StringComparison.OrdinalIgnoreCase)))
+        {
+            return $"another area already uses area-id '{routerId}'.";
+        }
+
+        List<OspfIpPrefix> backhaulNets = [];
+        foreach (OspfPlanBackhaulTemplate bh in backhauls)
+        {
+            if (OspfIpPrefix.TryParse(bh.NetworkCidr, out OspfIpPrefix p))
+            {
+                backhaulNets.Add(p);
+            }
+        }
+
+        foreach (OspfNeighbourRow neighbour in snapshot.Neighbours.Where(static n =>
+                     !string.Equals(n.State, "Down", StringComparison.OrdinalIgnoreCase)))
+        {
+            bool onBackhaul = backhauls.Any(b => string.Equals(b.Interface, neighbour.Interface, StringComparison.OrdinalIgnoreCase))
+                || (OspfIpPrefix.TryParseHost(neighbour.Address, out uint peer, out _)
+                    && backhaulNets.Any(n => n.ContainsHost(peer)));
+            if (!onBackhaul)
+            {
+                return $"neighbour {neighbour.Address} (router-id {neighbour.RouterId}) is not on a planned backbone backhaul.";
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Matches a RouterOS 6 backbone network to a single explicit, non-passive broadcast or ptmp interface whose
+    /// connected subnet equals <paramref name="prefix"/> and which has a Full neighbour (by interface or by address).
+    /// </summary>
+    private static ((OspfInterfaceRow Iface, OspfIpAddressRow Addr, OspfIpPrefix Subnet) Match, string Type)?
+        TryMatchNonPtpBackhaulV6(OspfCaptureSnapshot snapshot, OspfIpPrefix prefix)
+    {
+        List<((OspfInterfaceRow, OspfIpAddressRow, OspfIpPrefix), string)> found = [];
+        foreach (OspfInterfaceRow iface in snapshot.Interfaces
+                     .Where(static i => !string.IsNullOrWhiteSpace(i.Interface)
+                         && !i.Passive
+                         && !IsPointToPoint(i.NetworkType)
+                         && OspfBackhaulType.Normalize(i.NetworkType) is not null)
+                     .DistinctBy(static i => i.Interface, StringComparer.Ordinal))
+        {
+            foreach (OspfIpAddressRow addr in snapshot.IpAddresses.Where(a =>
+                         string.Equals(a.Interface, iface.Interface, StringComparison.Ordinal)))
+            {
+                if (TryInterfaceSubnet(addr, out OspfIpPrefix subnet)
+                    && subnet.Equals(prefix)
+                    && HasFullNeighbour(snapshot, iface.Interface!, prefix))
+                {
+                    found.Add(((iface, addr, subnet), OspfBackhaulType.Normalize(iface.NetworkType)!));
+                }
+            }
+        }
+
+        return found.Count == 1 ? found[0] : null;
+    }
+
+    /// <summary>
+    /// True when a Full neighbour is reported on <paramref name="interfaceName"/> or from an address inside
+    /// <paramref name="network"/> (RouterOS 7 neighbour rows may omit the interface).
+    /// </summary>
+    private static bool HasFullNeighbour(OspfCaptureSnapshot snapshot, string interfaceName, OspfIpPrefix network) =>
+        snapshot.Neighbours.Any(n =>
+            string.Equals(n.State, "Full", StringComparison.OrdinalIgnoreCase)
+            && (string.Equals(n.Interface, interfaceName, StringComparison.OrdinalIgnoreCase)
+                || (OspfIpPrefix.TryParseHost(n.Address, out uint peer, out _) && network.ContainsHost(peer))));
+
+    /// <summary>
+    /// Plans the Router ID loopback /32 found in a site area as a passive backbone loopback instead of a site matcher.
+    /// </summary>
+    private static void AddLoopbackMovedToBackbone(
+        List<OspfPlanLoopbackTemplate> loopbacks,
+        string backboneName,
+        string sourceArea,
+        string cidr,
+        string? interfaceName,
+        List<string> notes)
+    {
+        if (!loopbacks.Any(l => string.Equals(l.NetworkCidr, cidr, StringComparison.Ordinal)))
+        {
+            loopbacks.Add(new OspfPlanLoopbackTemplate
+            {
+                AreaName = backboneName,
+                NetworkCidr = cidr,
+                Interface = interfaceName,
+                Passive = true,
+            });
+        }
+
+        notes.Add(
+            $"{LoopbackMovedNotePrefix}Router ID loopback {cidr} was advertised in site area '{sourceArea}'; "
+            + "it is planned as a passive backbone loopback.");
     }
 
     /// <summary>
@@ -748,6 +934,7 @@ internal static class OspfMigrationPlanner
     /// <param name="areas">Planned areas used to resolve area references.</param>
     /// <param name="backboneName">Name of the backbone area.</param>
     /// <param name="areaNameById">Area names keyed by area ID.</param>
+    /// <param name="loopbackCidr">Loopback /32 selected as the Router ID; a site-area advertisement of it moves to the backbone.</param>
     /// <param name="backhauls">Receives active backbone PTP backhaul templates.</param>
     /// <param name="loopbacks">Receives passive backbone loopback templates.</param>
     /// <param name="sites">Receives passive site network matchers.</param>
@@ -759,6 +946,7 @@ internal static class OspfMigrationPlanner
         List<OspfPlanArea> areas,
         string backboneName,
         Dictionary<string, string> areaNameById,
+        string? loopbackCidr,
         List<OspfPlanBackhaulTemplate> backhauls,
         List<OspfPlanLoopbackTemplate> loopbacks,
         List<OspfPlanSiteNetworkTemplate> sites,
@@ -821,9 +1009,8 @@ internal static class OspfMigrationPlanner
             // when a Full neighbour on the same interface corroborates the adjacency (bridged /
             // VLAN / wireless logical backhaul).
             bool neighbourFullOnIface = !string.IsNullOrWhiteSpace(template.Interfaces)
-                && snapshot.Neighbours.Any(n =>
-                    string.Equals(n.State, "Full", StringComparison.OrdinalIgnoreCase)
-                    && string.Equals(n.Interface, template.Interfaces, StringComparison.OrdinalIgnoreCase));
+                && OspfIpPrefix.TryParse(template.Networks, out OspfIpPrefix templateNet)
+                && HasFullNeighbour(snapshot, template.Interfaces.Trim(), templateNet);
             if (isBackbone && !passive && (ptp || neighbourFullOnIface)
                 && !string.IsNullOrWhiteSpace(template.Interfaces)
                 && OspfIpPrefix.TryParse(template.Networks, out OspfIpPrefix net))
@@ -847,11 +1034,22 @@ internal static class OspfMigrationPlanner
                         $"Narrowing backhaul networks from '{net.ToCidrString()}' to interface subnet '{exactSubnet.ToCidrString()}'.");
                 }
 
-                if (!ptp && neighbourFullOnIface)
+                string backhaulType = OspfBackhaulType.Ptp;
+                if (!ptp)
                 {
+                    if (OspfBackhaulType.Normalize(template.Type) is not { } sourceType)
+                    {
+                        errors.Add(
+                            $"Active backbone template on '{template.Interfaces}' has a Full neighbour but network type "
+                            + $"'{template.Type ?? "<unset>"}' is not explicit ptp, broadcast or ptmp; cannot keep it safely.");
+                        continue;
+                    }
+
+                    backhaulType = sourceType;
                     notes.Add(
-                        $"Classifying non-PTP active backbone template on '{template.Interfaces}' as backhaul "
-                        + "using Full neighbour corroboration; planned type normalised to ptp.");
+                        $"{NonPtpBackhaulNotePrefix}'{template.Interfaces}' {exactSubnet.ToCidrString()} is an active "
+                        + $"{sourceType} backhaul with a Full neighbour; it keeps network type {sourceType} (not converted "
+                        + "to ptp).");
                 }
 
                 backhauls.Add(new OspfPlanBackhaulTemplate
@@ -860,7 +1058,7 @@ internal static class OspfMigrationPlanner
                     Interface = template.Interfaces!,
                     NetworkCidr = exactSubnet.ToCidrString(),
                     Cost = FleetBackhaulCost,
-                    Type = "ptp",
+                    Type = backhaulType,
                     Passive = false,
                     SourceCost = template.Cost,
                 });
@@ -882,6 +1080,28 @@ internal static class OspfMigrationPlanner
             {
                 foreach (OspfIpPrefix siteNet in siteNets)
                 {
+                    if (siteNets.Count == 1
+                        && siteNet.PrefixLength == 32
+                        && string.Equals(siteNet.ToCidrString(), loopbackCidr, StringComparison.Ordinal))
+                    {
+                        string? loopIface = NullIfWhite(template.Interfaces) is { } ti
+                            && !OspfSiteMatcherConsolidation.IsAllInterfaces(ti)
+                                ? ti
+                                : snapshot.IpAddresses.FirstOrDefault(a =>
+                                    OspfIpPrefix.TryParseHost(a.Address, out uint host, out _)
+                                    && host == siteNet.NetworkAddress)?.Interface;
+                        AddLoopbackMovedToBackbone(loopbacks, backboneName, areaName, siteNet.ToCidrString(), loopIface, notes);
+                        supersededBackhauls.Add(OspfTemplateSemanticIdentity.FromCaptured(
+                            areaName,
+                            template.Interfaces,
+                            template.Networks ?? string.Empty,
+                            passive,
+                            OspfTemplateSemanticIdentity.CaptureFromTemplateRow(
+                                template,
+                                ResolveAreaInstanceName(snapshot, areaName))));
+                        continue;
+                    }
+
                     if (!passive)
                     {
                         notes.Add(

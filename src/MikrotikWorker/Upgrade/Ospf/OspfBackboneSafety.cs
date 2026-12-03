@@ -78,9 +78,9 @@ internal static class OspfBackboneSafety
                     $"Active backhaul '{bh.Interface}' cost is {bh.Cost}; required {OspfMigrationPlanner.FleetBackhaulCost}.");
             }
 
-            if (!string.Equals(bh.Type, "ptp", StringComparison.OrdinalIgnoreCase))
+            if (!OspfBackhaulType.IsAllowed(bh.Type))
             {
-                errors.Add($"Active backhaul '{bh.Interface}' type must be ptp (observed '{bh.Type}').");
+                errors.Add($"Active backhaul '{bh.Interface}' type must be ptp, broadcast or ptmp (observed '{bh.Type}').");
             }
 
             if (!backboneNames.Contains(bh.AreaName))
