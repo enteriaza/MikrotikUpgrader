@@ -81,6 +81,14 @@ Migration exists to move **legacy** configurations into the **target** fleet arc
 - Bridged / VLAN / wireless logical interfaces are accepted when Full neighbour evidence uniquely identifies the adjacency.
 - Physical Ethernet PTP is not required when the OSPF adjacency is on a valid logical interface.
 - Zero or multiple equally evidenced candidates remain a hard stop. Selection is never “first returned”.
+- RouterOS 6 lists one dynamic OSPF interface row per activated address; duplicate rows for one interface count once.
+- Configuration RouterOS never activates is not migrated (noted, not an error): a backbone network matching no local address (host, or peer for PTP addresses), or an active PTP interface entry with no address in any network.
+- These are not backhauls and are left to the RouterOS 7 converted template (cleanup preserves them as non-conflicting):
+  - a backbone network that maps to no active PTP interface and has no Full neighbour on any interface it activates (passive camera/PM/PSU/BM/server `/30` stubs);
+  - a backbone non-`/30` LAN on an active PTP interface with no Full neighbour;
+  - a backbone customer pool that activates only on dynamic `<pppoe-…>` sessions with no neighbour.
+- An active PTP interface that is not a backhaul and has no Full neighbour becomes passive under fleet policy. With a Full neighbour it remains a hard stop.
+- RouterOS 7 active backbone PTP templates that set only `networks=` or only `interfaces=` resolve the missing half to exactly one local `/30`/`/31`; the source template is recorded as superseded so cleanup removes it once the full backhaul template is in place. Zero (interfaces-only) or several matches remain a hard stop.
 
 ### Backhaul cost
 

@@ -250,6 +250,7 @@ internal static class OspfMigrationPlanner
         List<OspfPlanBackhaulTemplate> backhauls = [];
         List<OspfPlanLoopbackTemplate> loopbacks = [];
         List<OspfPlanSiteNetworkTemplate> sites = [];
+        List<OspfSupersededTemplateIdentity> supersededBackhauls = [];
 
         if (eligible.SourceKind == OspfCaptureSourceKind.RouterOsV6)
         {
@@ -274,6 +275,7 @@ internal static class OspfMigrationPlanner
                 backhauls,
                 loopbacks,
                 sites,
+                supersededBackhauls,
                 errors,
                 notes);
         }
@@ -354,7 +356,7 @@ internal static class OspfMigrationPlanner
         OspfSiteConsolidationResult consolidation =
             OspfSiteMatcherConsolidation.ConsolidateWithProvenance(sites, ranges, notes);
         sites = consolidation.Consolidated.ToList();
-        List<OspfSupersededTemplateIdentity> superseded = consolidation.Superseded.ToList();
+        List<OspfSupersededTemplateIdentity> superseded = [.. consolidation.Superseded, .. supersededBackhauls];
 
         OspfPlanArea? siteArea = areas.FirstOrDefault(static a => !a.IsBackbone);
         if (siteArea is not null
@@ -488,13 +490,35 @@ internal static class OspfMigrationPlanner
                 continue;
             }
 
+            if (isBackbone && !snapshot.IpAddresses.Any(a => AddressFallsIn(a, prefix)))
+            {
+                notes.Add(
+                    $"Backbone network '{prefix.ToCidrString()}' matches no local address, so RouterOS 6 never "
+                    + "activates it; it is not migrated.");
+                continue;
+            }
+
+            if (isBackbone
+                && snapshot.IpAddresses
+                    .Where(a => AddressFallsIn(a, prefix))
+                    .All(a => IsPppoeCustomerSession(snapshot, a.Interface)))
+            {
+                notes.Add(
+                    $"Backbone network '{prefix.ToCidrString()}' activates only on dynamic PPPoE customer sessions "
+                    + "with no OSPF neighbour; it is a customer address pool, not a backhaul, and RouterOS 7 "
+                    + "keeps its converted template.");
+                continue;
+            }
+
             if (isBackbone)
             {
-                // Backbone non-/32: must map to unique active PTP interface
+                // Backbone non-/32: must map to unique active PTP interface. RouterOS 6 lists a dynamic
+                // OSPF interface row per activated address, so one interface can appear several times.
                 List<OspfInterfaceRow> candidates = snapshot.Interfaces
                     .Where(i => !string.IsNullOrWhiteSpace(i.Interface)
                         && !i.Passive
                         && IsPointToPoint(i.NetworkType))
+                    .DistinctBy(static i => i.Interface, StringComparer.Ordinal)
                     .ToList();
 
                 List<(OspfInterfaceRow Iface, OspfIpAddressRow Addr, OspfIpPrefix Subnet)> matches = [];
@@ -546,6 +570,15 @@ internal static class OspfMigrationPlanner
                     }
                 }
 
+                if (matches.Count == 0 && !HasFullNeighbourOnMatchedInterface(snapshot, prefix))
+                {
+                    notes.Add(
+                        $"Backbone network '{prefix.ToCidrString()}' activates only on passive or non-PTP interfaces "
+                        + "with no OSPF neighbour; it is a stub advertisement, not a backhaul, and RouterOS 7 keeps "
+                        + "its converted template.");
+                    continue;
+                }
+
                 if (matches.Count != 1)
                 {
                     errors.Add(
@@ -554,6 +587,13 @@ internal static class OspfMigrationPlanner
                 }
 
                 (OspfInterfaceRow matchedIface, _, OspfIpPrefix matchedSubnet) = matches[0];
+                if (matchedSubnet.PrefixLength < 30 && !HasFullNeighbourOnMatchedInterface(snapshot, prefix))
+                {
+                    notes.Add(
+                        $"Backbone network '{prefix.ToCidrString()}' on '{matchedIface.Interface}' is a LAN with no OSPF "
+                        + "neighbour, not a backhaul; RouterOS 7 keeps its converted template.");
+                    continue;
+                }
                 backhauls.Add(new OspfPlanBackhaulTemplate
                 {
                     AreaName = backboneName,
@@ -585,18 +625,120 @@ internal static class OspfMigrationPlanner
             });
         }
 
-        // Named active PTP without backbone network → fail
-        foreach (OspfInterfaceRow iface in snapshot.Interfaces.Where(i =>
-                     !string.IsNullOrWhiteSpace(i.Interface) && !i.Passive && IsPointToPoint(i.NetworkType)))
+        // Named active PTP without backbone network → fail, unless RouterOS 6 never runs OSPF on it or it
+        // is a site-area interface without an adjacency (site matchers are passive under fleet policy).
+        int pppoeSessions = 0;
+        foreach (OspfInterfaceRow iface in snapshot.Interfaces
+                     .Where(i => !string.IsNullOrWhiteSpace(i.Interface) && !i.Passive && IsPointToPoint(i.NetworkType))
+                     .DistinctBy(static i => i.Interface, StringComparer.Ordinal))
         {
             bool covered = backhauls.Any(b =>
                 string.Equals(b.Interface, iface.Interface, StringComparison.Ordinal));
-            if (!covered)
+            if (covered)
             {
-                errors.Add(
-                    $"Active PTP OSPF interface '{iface.Interface}' has no matching backbone network classification.");
+                continue;
+            }
+
+            if (IsPppoeCustomerSession(snapshot, iface.Interface))
+            {
+                pppoeSessions++;
+                continue;
+            }
+
+            List<string> coveringAreas = CoveringNetworkAreas(snapshot, areas, areaNameById, iface.Interface!);
+            if (coveringAreas.Count == 0)
+            {
+                notes.Add(
+                    $"Active PTP OSPF interface '{iface.Interface}' has no address covered by an OSPF network, so "
+                    + "RouterOS 6 never runs OSPF on it; the interface entry is not migrated.");
+                continue;
+            }
+
+            bool hasFullNeighbour = snapshot.Neighbours.Any(n =>
+                string.Equals(n.State, "Full", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(n.Interface, iface.Interface, StringComparison.Ordinal));
+            if (!hasFullNeighbour)
+            {
+                notes.Add(
+                    $"Active PTP OSPF interface '{iface.Interface}' is not a backhaul and has no Full neighbour; "
+                    + "it becomes passive under fleet policy.");
+                continue;
+            }
+
+            errors.Add(
+                $"Active PTP OSPF interface '{iface.Interface}' has no matching backbone network classification.");
+        }
+
+        if (pppoeSessions > 0)
+        {
+            notes.Add(
+                $"{pppoeSessions} active OSPF interface(s) are dynamic PPPoE customer sessions with no neighbour; "
+                + "they are not backhauls and become passive under fleet policy.");
+        }
+    }
+
+    /// <summary>
+    /// True when a Full neighbour exists on any interface carrying an address that <paramref name="prefix"/> activates.
+    /// </summary>
+    private static bool HasFullNeighbourOnMatchedInterface(OspfCaptureSnapshot snapshot, OspfIpPrefix prefix)
+    {
+        HashSet<string> interfaces = snapshot.IpAddresses
+            .Where(a => !string.IsNullOrWhiteSpace(a.Interface) && AddressFallsIn(a, prefix))
+            .Select(static a => a.Interface!)
+            .ToHashSet(StringComparer.Ordinal);
+        return snapshot.Neighbours.Any(n =>
+            string.Equals(n.State, "Full", StringComparison.OrdinalIgnoreCase)
+            && n.Interface is not null
+            && interfaces.Contains(n.Interface));
+    }
+
+    /// <summary>
+    /// True for a dynamic PPPoE server session interface (<c>&lt;pppoe-…&gt;</c>) on which no Full neighbour is formed.
+    /// </summary>
+    private static bool IsPppoeCustomerSession(OspfCaptureSnapshot snapshot, string? interfaceName) =>
+        interfaceName is not null
+        && interfaceName.StartsWith("<pppoe-", StringComparison.OrdinalIgnoreCase)
+        && !snapshot.Neighbours.Any(n =>
+            string.Equals(n.State, "Full", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(n.Interface, interfaceName, StringComparison.Ordinal));
+
+    /// <summary>
+    /// True when RouterOS 6 network matching would select this address for <paramref name="prefix"/>: the local
+    /// address or, for point-to-point addresses, the peer <c>network</c> lies inside the prefix.
+    /// </summary>
+    private static bool AddressFallsIn(OspfIpAddressRow address, OspfIpPrefix prefix) =>
+        (OspfIpPrefix.TryParseHost(address.Address, out uint host, out _) && prefix.ContainsHost(host))
+        || (OspfIpPrefix.TryParseHost(address.Network, out uint peer, out _) && prefix.ContainsHost(peer));
+
+    /// <summary>
+    /// Names of the planned areas whose enabled RouterOS 6 network statements cover any address on the interface.
+    /// </summary>
+    private static List<string> CoveringNetworkAreas(
+        OspfCaptureSnapshot snapshot,
+        List<OspfPlanArea> areas,
+        Dictionary<string, string> areaNameById,
+        string interfaceName)
+    {
+        List<OspfIpAddressRow> addresses = snapshot.IpAddresses
+            .Where(a => string.Equals(a.Interface, interfaceName, StringComparison.Ordinal))
+            .ToList();
+        List<string> result = [];
+        foreach (OspfNetworkRow network in snapshot.Networks)
+        {
+            if (!OspfIpPrefix.TryParse(network.Network, out OspfIpPrefix prefix)
+                || !addresses.Any(a => AddressFallsIn(a, prefix)))
+            {
+                continue;
+            }
+
+            string? areaName = ResolveAreaName(network.Area, areas, areaNameById);
+            if (areaName is not null && !result.Contains(areaName, StringComparer.Ordinal))
+            {
+                result.Add(areaName);
             }
         }
+
+        return result;
     }
 
     /// <summary>
@@ -609,6 +751,7 @@ internal static class OspfMigrationPlanner
     /// <param name="backhauls">Receives active backbone PTP backhaul templates.</param>
     /// <param name="loopbacks">Receives passive backbone loopback templates.</param>
     /// <param name="sites">Receives passive site network matchers.</param>
+    /// <param name="supersededBackhauls">Receives source templates replaced by a resolved backhaul template.</param>
     /// <param name="errors">Receives validation errors.</param>
     /// <param name="notes">Receives normalisation notes.</param>
     private static void ClassifyFromV7(
@@ -619,6 +762,7 @@ internal static class OspfMigrationPlanner
         List<OspfPlanBackhaulTemplate> backhauls,
         List<OspfPlanLoopbackTemplate> loopbacks,
         List<OspfPlanSiteNetworkTemplate> sites,
+        List<OspfSupersededTemplateIdentity> supersededBackhauls,
         List<string> errors,
         List<string> notes)
     {
@@ -660,6 +804,16 @@ internal static class OspfMigrationPlanner
                     Interface = NullIfWhite(template.Interfaces),
                     Passive = true,
                 });
+                continue;
+            }
+
+            // Active backbone PTP template with only networks= or only interfaces=: resolve the missing half
+            // from the address table, exactly as RouterOS 7 matches it.
+            bool hasInterfaces = !string.IsNullOrWhiteSpace(template.Interfaces);
+            bool hasNetworks = !string.IsNullOrWhiteSpace(template.Networks);
+            if (isBackbone && !passive && ptp && hasInterfaces != hasNetworks)
+            {
+                ClassifyHalfSpecifiedBackhaul(snapshot, template, backboneName, backhauls, supersededBackhauls, errors, notes);
                 continue;
             }
 
@@ -763,6 +917,92 @@ internal static class OspfMigrationPlanner
                 errors.Add(
                     $"Unrecognised active interface-template area='{template.Area}' interfaces='{template.Interfaces}' networks='{template.Networks}' cannot be classified as a backhaul.");
             }
+        }
+    }
+
+    /// <summary>
+    /// Classifies an active backbone PTP template that sets only <c>networks=</c> or only <c>interfaces=</c>.
+    /// Exactly one local interface subnet must match; a networks-only template that matches no address is
+    /// inert and skipped; anything else fails closed.
+    /// </summary>
+    private static void ClassifyHalfSpecifiedBackhaul(
+        OspfCaptureSnapshot snapshot,
+        OspfInterfaceTemplateRow template,
+        string backboneName,
+        List<OspfPlanBackhaulTemplate> backhauls,
+        List<OspfSupersededTemplateIdentity> superseded,
+        List<string> errors,
+        List<string> notes)
+    {
+        bool networksOnly = string.IsNullOrWhiteSpace(template.Interfaces);
+        OspfIpPrefix net = default;
+        if (networksOnly && !OspfIpPrefix.TryParse(template.Networks, out net))
+        {
+            errors.Add($"Active backbone template networks='{template.Networks}' is not a single valid prefix.");
+            return;
+        }
+
+        List<(string Interface, OspfIpPrefix Subnet)> found = [];
+        foreach (OspfIpAddressRow addr in snapshot.IpAddresses.Where(OspfInventoryEligibility.IsEligible))
+        {
+            if (string.IsNullOrWhiteSpace(addr.Interface)
+                || !TryInterfaceSubnet(addr, out OspfIpPrefix subnet)
+                || subnet.PrefixLength is < 30 or > 31)
+            {
+                continue;
+            }
+
+            bool matches = networksOnly
+                ? subnet.Equals(net) || net.Contains(subnet)
+                : string.Equals(addr.Interface, template.Interfaces!.Trim(), StringComparison.Ordinal);
+            if (matches && !found.Any(f => f.Interface == addr.Interface && f.Subnet.Equals(subnet)))
+            {
+                found.Add((addr.Interface, subnet));
+            }
+        }
+
+        if (found.Count == 0 && networksOnly)
+        {
+            notes.Add(
+                $"Backbone template networks='{template.Networks}' matches no local /30 address, so RouterOS 7 never "
+                + "activates it; it is not migrated.");
+            return;
+        }
+
+        if (found.Count != 1)
+        {
+            errors.Add(
+                $"Active backbone template interfaces='{template.Interfaces}' networks='{template.Networks}' resolves to "
+                + $"{found.Count} local /30 interface subnets; expected exactly one.");
+            return;
+        }
+
+        (string iface, OspfIpPrefix exact) = found[0];
+        notes.Add(networksOnly
+            ? $"Backbone template networks='{template.Networks}' resolved to interface '{iface}' from the address table."
+            : $"Backbone template interfaces='{iface}' resolved to network '{exact.ToCidrString()}' from the address table.");
+        backhauls.Add(new OspfPlanBackhaulTemplate
+        {
+            AreaName = backboneName,
+            Interface = iface,
+            NetworkCidr = exact.ToCidrString(),
+            Cost = FleetBackhaulCost,
+            Type = "ptp",
+            Passive = false,
+            SourceCost = template.Cost,
+        });
+        superseded.Add(OspfTemplateSemanticIdentity.FromCaptured(
+            backboneName,
+            template.Interfaces,
+            template.Networks ?? string.Empty,
+            passive: false,
+            OspfTemplateSemanticIdentity.CaptureFromTemplateRow(
+                template,
+                ResolveAreaInstanceName(snapshot, backboneName))));
+        if (!string.IsNullOrWhiteSpace(template.Cost)
+            && template.Cost != FleetBackhaulCost.ToString(CultureInfo.InvariantCulture))
+        {
+            notes.Add($"Backhaul '{iface}' source cost '{template.Cost}' normalised to {FleetBackhaulCost}.");
         }
     }
 

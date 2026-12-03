@@ -85,6 +85,15 @@ internal sealed class OspfPresenceResult
         Detail = $"OSPF is in use: {activeNeighbours} active neighbour(s) of {neighbours}, {foreignLsas} LSA(s) from other routers of {lsas}; OSPF migration is required.",
     };
 
+    /// <summary>Active neighbours found; the LSA database was not read because it cannot change the outcome.</summary>
+    public static OspfPresenceResult InUseFromNeighbours(int neighbours, int activeNeighbours) => new()
+    {
+        Status = OspfPresenceStatus.OspfInUse,
+        NeighbourCount = neighbours,
+        ActiveNeighbourCount = activeNeighbours,
+        Detail = $"OSPF is in use: {activeNeighbours} active neighbour(s) of {neighbours}; LSA database not read (an active neighbour is sufficient); OSPF migration is required.",
+    };
+
     /// <summary>OSPF state read; no active neighbours and no foreign LSAs.</summary>
     public static OspfPresenceResult NotInUse(int neighbours, int lsas) => new()
     {
@@ -149,6 +158,18 @@ internal static class OspfActivityDetector
         if (neighbours.Error is not null)
         {
             return OspfPresenceResult.Failed($"{NeighbourCommand} could not be read ({neighbours.Error}).");
+        }
+
+        // Large backbone LSDBs can exceed the API receive timeout; skip them when neighbours already decide.
+        OspfPresenceResult neighbourOnly = Classify(neighbours.Rows!, [], new HashSet<IPAddress>());
+        if (neighbourOnly.Status == OspfPresenceStatus.DetectionFailed)
+        {
+            return neighbourOnly;
+        }
+
+        if (neighbourOnly.ActiveNeighbourCount > 0)
+        {
+            return OspfPresenceResult.InUseFromNeighbours(neighbourOnly.NeighbourCount, neighbourOnly.ActiveNeighbourCount);
         }
 
         ReadResult lsas = await ReadAsync(connection, LsaCommand, cancellationToken).ConfigureAwait(false);

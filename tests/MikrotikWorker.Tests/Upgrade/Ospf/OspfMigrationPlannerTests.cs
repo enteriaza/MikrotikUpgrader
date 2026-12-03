@@ -275,6 +275,25 @@ public sealed class OspfMigrationPlannerTests
                 Net("backbone", "10.0.0.0/24"),
                 Net("site", "10.10.0.0/16"),
             ]);
+        snapshot = new OspfCaptureSnapshot
+        {
+            ImportId = snapshot.ImportId,
+            JobId = snapshot.JobId,
+            RouterIp = snapshot.RouterIp,
+            Identity = snapshot.Identity,
+            RouterOsVersion = snapshot.RouterOsVersion,
+            Architecture = snapshot.Architecture,
+            SourceKind = snapshot.SourceKind,
+            Instances = snapshot.Instances,
+            Areas = snapshot.Areas,
+            AreaRanges = snapshot.AreaRanges,
+            Networks = snapshot.Networks,
+            Interfaces = snapshot.Interfaces,
+            IpAddresses = snapshot.IpAddresses,
+            Neighbours = [new OspfNeighbourRow { Address = "10.0.0.2", State = "Full", Interface = "ether1" }],
+            RoutingFilters = snapshot.RoutingFilters,
+            OspfV3Objects = snapshot.OspfV3Objects,
+        };
 
         OspfPlanValidationResult result = OspfMigrationPlanner.Build(snapshot);
         Assert.False(result.Succeeded);

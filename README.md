@@ -351,6 +351,8 @@ Per router it reads identity and version, then runs the OSPF usage check. OSPF c
 
 `ospf-preflight-<timestamp>-summary.csv` counts routers per disposition, failure code and warning.
 
+For each `BlockedPlanInvalid` router, `ospf-preflight-<timestamp>-blocked/<row>-<identity>.txt` holds the planner errors and the captured OSPF instances, areas, networks or templates, interfaces, addresses and neighbours (no authentication fields).
+
 ### Automated two-stage upgrade
 
 `FirmwareUpgrade:Enabled` is `true` by default (administrative kill-switch: `false` makes every job end `Failed` with an "administratively disabled" log entry). Set `AdvertisedBaseUrl` to an HTTP URL **reachable from routers** (not localhost), ending in `/firmware_files`. Place matching architecture packages for **6.49.23** and for the version-file RouterOS 7 target under `FirmwareFiles`.

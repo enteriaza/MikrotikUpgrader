@@ -593,15 +593,24 @@ internal static class OspfTemplateSemanticIdentity
     /// Determines whether a live row is semantically identical to a recorded superseded identity.
     /// </summary>
     /// <remarks>
-    /// Every identity attribute is compared after normalisation. Rows without area or networks, rows or identities with
-    /// invalid tokens, and rows or identities with an ambiguous auth key never match (fail closed).
+    /// Every identity attribute is compared after normalisation. Rows without area, rows without networks (unless both
+    /// row and identity are interfaces-only on the same named interface), rows or identities with invalid tokens, and
+    /// rows or identities with an ambiguous auth key never match (fail closed).
     /// </remarks>
     /// <param name="row">Live inventory row.</param>
     /// <param name="identity">Recorded superseded identity from the migration plan.</param>
     /// <returns>True only on a complete, unambiguous match.</returns>
     public static bool Matches(OspfTemplateInventoryRow row, OspfSupersededTemplateIdentity identity)
     {
-        if (string.IsNullOrWhiteSpace(row.Area) || string.IsNullOrWhiteSpace(row.Networks))
+        if (string.IsNullOrWhiteSpace(row.Area))
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(row.Networks)
+            && (!string.IsNullOrEmpty(identity.NetworkCidr)
+                || string.IsNullOrWhiteSpace(row.Interfaces)
+                || string.IsNullOrWhiteSpace(identity.Interfaces)))
         {
             return false;
         }

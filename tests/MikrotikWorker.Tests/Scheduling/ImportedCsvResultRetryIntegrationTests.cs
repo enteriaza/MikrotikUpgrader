@@ -525,7 +525,8 @@ public sealed class ImportedCsvResultRetryIntegrationTests
                 return null;
             }
 
-            using StreamReader reader = new(path, Encoding.UTF8);
+            using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using StreamReader reader = new(stream, Encoding.UTF8);
             using CsvHelper.CsvReader csv = new(
                 reader,
                 new CsvHelper.Configuration.CsvConfiguration(System.Globalization.CultureInfo.InvariantCulture)

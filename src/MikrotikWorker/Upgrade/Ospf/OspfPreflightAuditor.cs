@@ -96,6 +96,9 @@ internal sealed class OspfPreflightRecord
     /// <summary>Human-readable detail.</summary>
     public string? Detail { get; init; }
 
+    /// <summary>Planner inputs and errors for a router blocked on plan validation; null otherwise.</summary>
+    public string? PlanDiagnostics { get; init; }
+
     /// <summary>Print commands sent to the router.</summary>
     public IReadOnlyList<string> CommandsIssued { get; init; } = [];
 
@@ -146,7 +149,7 @@ internal sealed class OspfPreflightAuditor(
     /// <summary>
     /// Upper bound for the reads on one router after login.
     /// </summary>
-    internal static readonly TimeSpan PerRouterReadTimeout = TimeSpan.FromMinutes(2);
+    internal static readonly TimeSpan PerRouterReadTimeout = TimeSpan.FromMinutes(5);
 
     /// <summary>
     /// Warning code for enabled OSPF config with no active neighbours or foreign LSAs.
@@ -280,7 +283,8 @@ internal sealed class OspfPreflightAuditor(
         OspfPreflightRecord Record(
             OspfPreflightDisposition disposition,
             IReadOnlyList<string> codes,
-            string? detail) => new()
+            string? detail,
+            string? diagnostics = null) => new()
         {
             Input = target,
             Disposition = disposition,
@@ -295,6 +299,7 @@ internal sealed class OspfPreflightAuditor(
             FailureCodes = codes,
             Warnings = warnings,
             Detail = detail,
+            PlanDiagnostics = diagnostics,
             CommandsIssued = guarded.CommandsIssued,
             Duration = sw.Elapsed,
         };
@@ -349,7 +354,8 @@ internal sealed class OspfPreflightAuditor(
         return Record(
             OspfPreflightDisposition.BlockedPlanInvalid,
             OspfValidationFailureCodes.Classify(errors),
-            string.Join("; ", errors));
+            string.Join("; ", errors),
+            OspfPreflightDiagnostics.Format(snapshot, errors));
     }
 
     /// <summary>

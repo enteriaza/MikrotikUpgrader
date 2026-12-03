@@ -39,6 +39,20 @@ internal static class OspfPreflightReportWriter
 
         await File.WriteAllTextAsync(routersPath, FormatRoutersCsv(report), cancellationToken).ConfigureAwait(false);
         await File.WriteAllTextAsync(summaryPath, FormatSummaryCsv(report), cancellationToken).ConfigureAwait(false);
+
+        List<OspfPreflightRecord> blocked = report.Routers.Where(static r => r.PlanDiagnostics is not null).ToList();
+        if (blocked.Count > 0)
+        {
+            string diagnosticsDir = Path.Combine(outputDirectory, $"ospf-preflight-{stamp}-blocked");
+            Directory.CreateDirectory(diagnosticsDir);
+            foreach (OspfPreflightRecord r in blocked)
+            {
+                string name = $"{r.Input.RowNumber:D4}-{SafeFileName(r.Identity ?? r.Input.RouterIpText)}.txt";
+                await File.WriteAllTextAsync(Path.Combine(diagnosticsDir, name), r.PlanDiagnostics, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+
         return (routersPath, summaryPath);
     }
 
@@ -134,6 +148,15 @@ internal static class OspfPreflightReportWriter
         }
 
         return Path.Combine(directory, $"{name}-{Guid.NewGuid():N}{ext}");
+    }
+
+    /// <summary>
+    /// Replaces characters that are invalid in file names.
+    /// </summary>
+    private static string SafeFileName(string value)
+    {
+        char[] invalid = Path.GetInvalidFileNameChars();
+        return new string(value.Select(c => invalid.Contains(c) ? '_' : c).ToArray());
     }
 
     /// <summary>
